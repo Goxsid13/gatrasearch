@@ -69,8 +69,8 @@ object Gatra {
         return try { String(Base64.decode(u.substring(2), Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)) } catch (e: Exception) { h }
     }
 
-    private fun bing(q: String): List<R> {
-        val h = get("https://www.bing.com/search?q=${Uri.encode(q)}&setlang=id&cc=ID&count=30") ?: return emptyList()
+    private fun bing(q: String, first: Int = 1): List<R> {
+        val h = get("https://www.bing.com/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=$first") ?: return emptyList()
         return Jsoup.parse(h).select("li.b_algo").mapNotNull { e ->
             val a = e.selectFirst("h2 a") ?: return@mapNotNull null
             val u = unBing(a.attr("href")); if (!u.startsWith("http")) return@mapNotNull null
@@ -89,16 +89,16 @@ object Gatra {
         }
     }
 
-    private fun images(q: String): List<R> {
-        val h = get("https://www.bing.com/images/search?q=${Uri.encode(q)}&setlang=id&cc=ID") ?: return emptyList()
+    private fun images(q: String, page: Int): List<R> {
+        val h = get("https://www.bing.com/images/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=${(page - 1) * 30 + 1}&count=30") ?: return emptyList()
         return Jsoup.parse(h).select("a.iusc").mapNotNull { a ->
             val m = try { JSONObject(a.attr("m")) } catch (e: Exception) { return@mapNotNull null }
             val t = m.optString("turl"); if (t.isEmpty()) null else R(m.optString("purl").ifEmpty { m.optString("murl") }, m.optString("t"), "", t)
         }
     }
 
-    private fun news(q: String): List<R> {
-        val h = get("https://www.bing.com/news/search?q=${Uri.encode(q)}&setlang=id&cc=ID") ?: return emptyList()
+    private fun news(q: String, page: Int): List<R> {
+        val h = get("https://www.bing.com/news/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=${(page - 1) * 10 + 1}") ?: return emptyList()
         return Jsoup.parse(h).select("div.news-card, div.newsitem").mapNotNull { e ->
             val a = e.selectFirst("a.title") ?: return@mapNotNull null
             R(unBing(a.attr("href")), a.text(), e.selectFirst(".snippet")?.text() ?: "")
@@ -113,20 +113,23 @@ object Gatra {
         else -> 0.0
     }
 
-    private fun search(c: Context, q: String, cat: String): List<R> {
-        if (cat == "img") return images(q)
-        if (cat == "news") return news(q)
+    private fun search(c: Context, q: String, cat: String, page: Int): List<R> {
+        if (cat == "img") return images(q, page)
+        if (cat == "news") return news(q, page)
         val qq = if (cat == "edu") "$q (site:ac.id OR site:edu OR site:sch.id)" else q
-        val live = runBlocking(Dispatchers.IO) { listOf(async { bing(qq) }, async { ddg(qq) }).awaitAll() }
-        val lc = if (cat == "edu") emptyList() else local(c, q)
-        val map = LinkedHashMap<String, R>()
-        fun add(list: List<R>, w: Double) = list.forEachIndexed { i, r ->
-            val x = map.getOrPut(norm(r.url)) { r }
-            x.score += w / (60 + i)
+        val s = (page - 1) * 20
+        val live = runBlocking(Dispatchers.IO) {
+            listOf(async { bing(qq, s + 1) }, async { bing(qq, s + 11) }, async { if (page == 1) ddg(qq) else emptyList() }).awaitAll()
         }
-        add(lc, 1.2); live.forEach { add(it, 1.0) }
+        val lc = if (cat == "edu" || page > 1) emptyList() else local(c, q)
+        val map = LinkedHashMap<String, R>()
+        fun add(list: List<R>, w: Double, off: Int = 0) = list.forEachIndexed { i, r ->
+            val x = map.getOrPut(norm(r.url)) { r }
+            x.score += w / (60 + i + off)
+        }
+        add(lc, 1.2); add(live[0], 1.0); add(live[1], 1.0, 10); add(live[2], 1.0)
         map.values.forEach { it.score += bonus(it.domain) }
-        val out = map.values.sortedByDescending { it.score }.take(60)
+        val out = map.values.sortedByDescending { it.score }
         val fresh = live.flatten().distinctBy { it.url }.filter { it.title.isNotBlank() }
         if (fresh.isNotEmpty()) Thread { save(c, fresh) }.start()
         return out
@@ -145,11 +148,12 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
 .c>a{display:block;font-size:16px;color:#60a5fa;text-decoration:none;margin:8px 0 4px;line-height:1.3}.c p{margin:0;font-size:12.5px;color:#94a3b8;line-height:1.5}
 .m{display:block;width:calc(100% - 24px);margin:12px;background:#131c33;color:#f8fafc;border:0;border-radius:24px;padding:12px;font-size:13px}
 .g{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:0 12px}.g img{width:100%;height:120px;object-fit:cover;border-radius:8px}
+.pg{display:flex;justify-content:center;flex-wrap:wrap;gap:8px;padding:12px 12px 4px}.pn{min-width:38px;text-align:center;background:#131c33;color:#94a3b8;border-radius:19px;padding:9px 0;font-size:14px;text-decoration:none}.pn.on{background:#0284c7;color:#fff}
 .f{margin-top:16px;padding:16px 12px;background:#02040a;text-align:center;font-size:12px;color:#94a3b8}.f a{color:#94a3b8;text-decoration:none;margin:0 8px;line-height:2}"""
 
     private val cats = listOf("all" to "Semua", "img" to "Gambar", "web" to "Web", "news" to "Berita", "edu" to "Edukasi")
 
-    private fun page(q: String, cat: String, rs: List<R>?): String {
+    private fun page(q: String, cat: String, rs: List<R>?, p: Int = 1): String {
         val sb = StringBuilder("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>${q.h()} - gatra</title><style>$CSS</style></head><body>")
         sb.append("<div class=w><div class=lg>gatra<i></i></div><div class=sb>SEARCH</div>")
         sb.append("<form action='/search'><input type=text name=q value=\"${q.h()}\" placeholder='Cari tahu apa saja' autocomplete=off><input type=hidden name=cat value='$cat'></form></div>")
@@ -158,14 +162,22 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
             cats.forEach { (k, v) -> sb.append("<a class='t${if (k == cat) " on" else ""}' href='/search?q=${Uri.encode(q)}&cat=$k'>$v</a>") }
             sb.append("</div>")
             if (rs.isEmpty()) sb.append("<div class=n>Tidak ada hasil. Periksa koneksi internet.</div>")
-            else sb.append("<div class=n>Ditemukan ${rs.size} hasil untuk \"${q.h()}\"</div>")
+            else sb.append("<div class=n>Halaman $p untuk \"${q.h()}\"</div>")
             if (cat == "img") {
                 sb.append("<div class=g>"); rs.forEach { sb.append("<a href=\"${it.url.h()}\"><img loading=lazy src=\"${it.img.h()}\" alt=\"${it.title.h()}\"></a>") }; sb.append("</div>")
-            } else rs.forEachIndexed { i, r ->
-                sb.append("<div class='c${if (i >= 10) " hide" else ""}'><div class=s><img src='https://www.google.com/s2/favicons?domain=${r.domain}&sz=64' alt=''><div><b>${r.domain.h()}</b><span>${r.url.h()}</span></div></div>")
+            } else rs.forEach { r ->
+                sb.append("<div class=c><div class=s><img src='https://www.google.com/s2/favicons?domain=${r.domain}&sz=64' alt=''><div><b>${r.domain.h()}</b><span>${r.url.h()}</span></div></div>")
                 sb.append("<a href=\"${r.url.h()}\">${r.title.h()}</a>${if (r.snip.isNotBlank()) "<p>${r.snip.h()}</p>" else ""}</div>")
             }
-            if (cat != "img" && rs.size > 10) sb.append("<button class=m onclick=\"var h=document.querySelectorAll('.c.hide');for(var i=0;i<10&&i<h.length;i++)h[i].classList.remove('hide');if(!document.querySelector('.c.hide'))this.style.display='none'\">Hasil penelusuran lainnya ⌄</button>")
+            if (rs.isNotEmpty() || p > 1) {
+                val st = maxOf(1, p - 2)
+                fun lnk(n: Int, t: String, on: Boolean = false) = "<a class='pn${if (on) " on" else ""}' href='/search?q=${Uri.encode(q)}&cat=$cat&p=$n'>$t</a>"
+                sb.append("<div class=pg>")
+                if (p > 1) sb.append(lnk(p - 1, "‹"))
+                for (n in st..(st + 4)) sb.append(lnk(n, "$n", n == p))
+                if (rs.isNotEmpty()) sb.append(lnk(p + 1, "›"))
+                sb.append("</div>")
+            }
         }
         sb.append("<div class=f><div style='margin-bottom:8px'>Indonesia</div><a href='/info?p=help'>Bantuan</a><a href='/info?p=feedback'>Kirim masukan</a><a href='/info?p=privacy'>Privasi</a><a href='/info?p=terms'>Persyaratan</a></div></body></html>")
         return sb.toString()
@@ -184,7 +196,10 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
     fun serve(c: Context, u: Uri): WebResourceResponse {
         val cat = u.getQueryParameter("cat")?.takeIf { k -> cats.any { it.first == k } } ?: "all"
         val html = when (u.path) {
-            "/search" -> u.getQueryParameter("q")?.trim().orEmpty().let { q -> if (q.isEmpty()) page("", cat, null) else page(q, cat, search(c, q, cat)) }
+            "/search" -> u.getQueryParameter("q")?.trim().orEmpty().let { q ->
+                val p = u.getQueryParameter("p")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+                if (q.isEmpty()) page("", cat, null) else page(q, cat, search(c, q, cat, p), p)
+            }
             "/info" -> info(u.getQueryParameter("p"))
             else -> page("", "all", null)
         }
