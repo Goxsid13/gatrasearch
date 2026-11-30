@@ -21,7 +21,17 @@ object Gatra {
     fun isGatra(url: String) = url.startsWith("https://$HOST/")
 
     private const val UA = "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
-    private val http = OkHttpClient.Builder().connectTimeout(6, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).build()
+    private val jar = object : okhttp3.CookieJar {
+        private val store = java.util.concurrent.ConcurrentHashMap<String, List<okhttp3.Cookie>>()
+        override fun saveFromResponse(url: okhttp3.HttpUrl, cookies: List<okhttp3.Cookie>) {
+            store[url.host] = store[url.host].orEmpty().filter { o -> cookies.none { it.name == o.name } } + cookies
+        }
+        override fun loadForRequest(url: okhttp3.HttpUrl): List<okhttp3.Cookie> =
+            store[url.host].orEmpty().filter { it.expiresAt > System.currentTimeMillis() }
+    }
+    private val http = OkHttpClient.Builder().dns(DohDns).cookieJar(jar).connectTimeout(8, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build()
+    private val errs = java.util.Collections.synchronizedList(mutableListOf<String>())
+    @Volatile private var notice = ""
     private var db: SQLiteDatabase? = null
 
     class R(val url: String, val title: String, val snip: String, val img: String = "") {
@@ -59,8 +69,8 @@ object Gatra {
     // ---------- Scraper ----------
     private fun get(url: String): String? = try {
         http.newCall(Request.Builder().url(url).header("User-Agent", UA).header("Accept-Language", "id-ID,id;q=0.9,en;q=0.8").build())
-            .execute().use { if (it.isSuccessful) it.body?.string() else null }
-    } catch (e: Exception) { null }
+            .execute().use { if (it.isSuccessful) it.body?.string() else { errs.add("${Uri.parse(url).host}: HTTP ${it.code}"); null } }
+    } catch (e: Exception) { errs.add("${Uri.parse(url).host}: ${e.javaClass.simpleName}"); null }
 
     private fun unBing(h: String): String {
         if ("bing.com/ck" !in h) return h
@@ -71,10 +81,21 @@ object Gatra {
 
     private fun bing(q: String, first: Int = 1): List<R> {
         val h = get("https://www.bing.com/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=$first") ?: return emptyList()
-        return Jsoup.parse(h).select("li.b_algo").mapNotNull { e ->
+        val out = Jsoup.parse(h).select("li.b_algo, #b_results > li:has(h2 > a)").mapNotNull { e ->
             val a = e.selectFirst("h2 a") ?: return@mapNotNull null
             val u = unBing(a.attr("href")); if (!u.startsWith("http")) return@mapNotNull null
-            R(u, a.text(), e.selectFirst(".b_caption p, p.b_lineclamp2, .b_algoSlug")?.text() ?: "")
+            R(u, a.text(), e.selectFirst(".b_caption p, p.b_lineclamp2, p.b_lineclamp3, p.b_lineclamp4, .b_algoSlug, .b_snippet")?.text() ?: "")
+        }
+        if (out.isEmpty()) errs.add(if ("captcha" in h.lowercase()) "bing.com: meminta verifikasi" else "bing.com: hasil tidak dikenali")
+        return out
+    }
+
+    private fun mojeek(q: String, first: Int): List<R> {
+        val h = get("https://www.mojeek.com/search?q=${Uri.encode(q)}&s=$first") ?: return emptyList()
+        return Jsoup.parse(h).select("ul.results-standard > li").mapNotNull { e ->
+            val a = e.selectFirst("a.title") ?: return@mapNotNull null
+            val u = a.attr("href"); if (!u.startsWith("http")) return@mapNotNull null
+            R(u, a.text(), e.selectFirst("p.s")?.text() ?: "")
         }
     }
 
@@ -114,12 +135,15 @@ object Gatra {
     }
 
     private fun search(c: Context, q: String, cat: String, page: Int): List<R> {
-        if (cat == "img") return images(q, page)
-        if (cat == "news") return news(q, page)
+        errs.clear(); notice = ""
+        fun fin(r: List<R>): List<R> { notice = errs.distinct().joinToString("; "); return r }
+        if (cat == "img") return fin(images(q, page))
+        if (cat == "news") return fin(news(q, page))
         val qq = if (cat == "edu") "$q (site:ac.id OR site:edu OR site:sch.id)" else q
         val s = (page - 1) * 20
         val live = runBlocking(Dispatchers.IO) {
-            listOf(async { bing(qq, s + 1) }, async { bing(qq, s + 11) }, async { if (page == 1) ddg(qq) else emptyList() }).awaitAll()
+            listOf(async { bing(qq, s + 1) }, async { bing(qq, s + 11) }, async { if (page == 1) ddg(qq) else emptyList() },
+                async { mojeek(qq, s + 1) }, async { mojeek(qq, s + 11) }).awaitAll()
         }
         val lc = if (cat == "edu" || page > 1) emptyList() else local(c, q)
         val map = LinkedHashMap<String, R>()
@@ -127,12 +151,12 @@ object Gatra {
             val x = map.getOrPut(norm(r.url)) { r }
             x.score += w / (60 + i + off)
         }
-        add(lc, 1.2); add(live[0], 1.0); add(live[1], 1.0, 10); add(live[2], 1.0)
+        add(lc, 1.2); add(live[0], 1.0); add(live[1], 1.0, 10); add(live[2], 1.0); add(live[3], 0.9); add(live[4], 0.9, 10)
         map.values.forEach { it.score += bonus(it.domain) }
         val out = map.values.sortedByDescending { it.score }
         val fresh = live.flatten().distinctBy { it.url }.filter { it.title.isNotBlank() }
         if (fresh.isNotEmpty()) Thread { save(c, fresh) }.start()
-        return out
+        return fin(out)
     }
 
     // ---------- HTML ----------
@@ -153,7 +177,7 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
 
     private val cats = listOf("all" to "Semua", "img" to "Gambar", "web" to "Web", "news" to "Berita", "edu" to "Edukasi")
 
-    private fun page(q: String, cat: String, rs: List<R>?, p: Int = 1): String {
+    private fun page(q: String, cat: String, rs: List<R>?, p: Int = 1, note: String = ""): String {
         val sb = StringBuilder("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>${q.h()} - gatra</title><style>$CSS</style></head><body>")
         sb.append("<div class=w><div class=lg>gatra<i></i></div><div class=sb>SEARCH</div>")
         sb.append("<form action='/search'><input type=text name=q value=\"${q.h()}\" placeholder='Cari tahu apa saja' autocomplete=off><input type=hidden name=cat value='$cat'></form></div>")
@@ -161,8 +185,11 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
             sb.append("<div class=tb>")
             cats.forEach { (k, v) -> sb.append("<a class='t${if (k == cat) " on" else ""}' href='/search?q=${Uri.encode(q)}&cat=$k'>$v</a>") }
             sb.append("</div>")
-            if (rs.isEmpty()) sb.append("<div class=n>Tidak ada hasil. Periksa koneksi internet.</div>")
-            else sb.append("<div class=n>Halaman $p untuk \"${q.h()}\"</div>")
+            if (rs.isEmpty()) sb.append("<div class=n>Tidak ada hasil.${if (note.isNotBlank()) " Penyebab: ${note.h()}." else " Periksa koneksi internet."}</div>")
+            else {
+                sb.append("<div class=n>Halaman $p untuk \"${q.h()}\"</div>")
+                if (note.isNotBlank() && rs.size < 8) sb.append("<div class=n>Catatan: ${note.h()}</div>")
+            }
             if (cat == "img") {
                 sb.append("<div class=g>"); rs.forEach { sb.append("<a href=\"${it.url.h()}\"><img loading=lazy src=\"${it.img.h()}\" alt=\"${it.title.h()}\"></a>") }; sb.append("</div>")
             } else rs.forEach { r ->
@@ -198,7 +225,7 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
         val html = when (u.path) {
             "/search" -> u.getQueryParameter("q")?.trim().orEmpty().let { q ->
                 val p = u.getQueryParameter("p")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-                if (q.isEmpty()) page("", cat, null) else page(q, cat, search(c, q, cat, p), p)
+                if (q.isEmpty()) page("", cat, null) else page(q, cat, search(c, q, cat, p), p, notice)
             }
             "/info" -> info(u.getQueryParameter("p"))
             else -> page("", "all", null)
