@@ -1,3 +1,6 @@
+import java.text.SimpleDateFormat
+import java.util.Date
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -14,9 +17,13 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = (System.currentTimeMillis() / 60000).toInt() // naik otomatis tiap build -> selalu bisa update
-        versionName = "3.0." + java.text.SimpleDateFormat("yyMMdd.HHmm").format(java.util.Date())
+        versionName = "3.0." + SimpleDateFormat("yyMMdd.HHmm").format(Date())
     }
-    buildTypes { release { signingConfig = signingConfigs.getByName("debug") } } // sideload; bukan untuk Play Store
+    signingConfigs { create("gatra") { storeFile = file("gatra.keystore"); storePassword = "gatrasearch"; keyAlias = "gatra"; keyPassword = "gatrasearch" } }
+    buildTypes {
+        release { signingConfig = signingConfigs.getByName("gatra") }
+        debug { signingConfig = signingConfigs.getByName("gatra") }
+    }
     buildFeatures { compose = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
