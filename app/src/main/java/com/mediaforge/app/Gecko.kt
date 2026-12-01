@@ -178,7 +178,7 @@ class GWeb(
 
     private val nav = object : GeckoSession.NavigationDelegate {
         override fun onLocationChange(s: GeckoSession, u: String?, perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>, hasUserGesture: Boolean) {
-            if (u == null) return
+            if (u == null || u.startsWith("about:")) return
             url = u; applyTp(); onPage(u)
         }
         override fun onCanGoBack(s: GeckoSession, b: Boolean) { canBack = b }
