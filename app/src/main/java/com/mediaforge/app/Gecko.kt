@@ -53,17 +53,17 @@ object GeckoHost {
     }
 
     fun extList(cb: (List<WebExtension>) -> Unit) {
-        rt.webExtensionController.list().accept({ l -> cb(l.orEmpty().sortedByDescending { it.id == BUILTIN_ID }) }, { t -> DebugLog.add("EKSTENSI", "gagal membaca daftar: ${t.message}"); cb(emptyList()) })
+        rt.webExtensionController.list().accept({ l -> cb(l.orEmpty().sortedByDescending { it.id == BUILTIN_ID }) }, { t -> DebugLog.add("EKSTENSI", "gagal membaca daftar: ${t?.message}"); cb(emptyList()) })
     }
     fun extSet(e: WebExtension, on: Boolean, done: () -> Unit) {
         if (e.id == BUILTIN_ID) return
         val c = rt.webExtensionController
         (if (on) c.enable(e, WebExtensionController.EnableSource.USER) else c.disable(e, WebExtensionController.EnableSource.USER))
-            .accept({ DebugLog.add("EKSTENSI", "${e.metaData.name} ${if (on) "diaktifkan" else "dinonaktifkan"}"); done() }, { t -> DebugLog.add("EKSTENSI", "gagal ubah status: ${t.message}"); done() })
+            .accept({ DebugLog.add("EKSTENSI", "${e.metaData.name} ${if (on) "diaktifkan" else "dinonaktifkan"}"); done() }, { t -> DebugLog.add("EKSTENSI", "gagal ubah status: ${t?.message}"); done() })
     }
     fun extRemove(e: WebExtension, done: () -> Unit) {
         if (e.id == BUILTIN_ID || e.isBuiltIn) return
-        rt.webExtensionController.uninstall(e).accept({ DebugLog.add("EKSTENSI", "${e.metaData.name} dihapus"); done() }, { t -> DebugLog.add("EKSTENSI", "gagal hapus: ${t.message}"); done() })
+        rt.webExtensionController.uninstall(e).accept({ DebugLog.add("EKSTENSI", "${e.metaData.name} dihapus"); done() }, { t -> DebugLog.add("EKSTENSI", "gagal hapus: ${t?.message}"); done() })
     }
     /** Pasang dari tautan AMO (halaman add-on) atau tautan langsung .xpi. [msg] dipanggil dengan hasil. */
     fun extInstallUrl(link: String, msg: (String) -> Unit) {
@@ -87,7 +87,7 @@ object GeckoHost {
         DebugLog.add("EKSTENSI", "memasang $uri")
         rt.webExtensionController.install(uri, WebExtensionController.INSTALLATION_METHOD_MANAGER).accept(
             { e -> DebugLog.add("EKSTENSI", "terpasang: ${e?.metaData?.name}"); msg("Terpasang: ${e?.metaData?.name ?: ""}") },
-            { t -> DebugLog.add("EKSTENSI", "gagal pasang: ${t.message}"); msg(if (permAsk == null && t.message?.contains("USER_CANCELED") == true) "Dibatalkan" else "Gagal memasang: ${t.message}") })
+            { t -> DebugLog.add("EKSTENSI", "gagal pasang: ${t?.message}"); msg(if (permAsk == null && t?.message?.contains("USER_CANCELED") == true) "Dibatalkan" else "Gagal memasang: ${t?.message}") })
     }
 
     private val bg = object : WebExtension.MessageDelegate {
@@ -121,7 +121,7 @@ object GeckoHost {
         rt.settings.contentBlocking.setAntiTracking(ContentBlocking.AntiTracking.DEFAULT or ContentBlocking.AntiTracking.CRYPTOMINING)
         rt.webExtensionController.ensureBuiltIn("resource://android/assets/mf/", "mf@gatra.search").accept({ e ->
             if (e != null) { ext = e; e.setMessageDelegate(bg, "browser"); tabs.toList().forEach { it.attach(e) }; DebugLog.add("EKSTENSI", "Gatra Helper termuat") }
-        }, { t -> DebugLog.add("EKSTENSI", "gagal memuat Gatra Helper: ${t.message}") })
+        }, { t -> DebugLog.add("EKSTENSI", "gagal memuat Gatra Helper: ${t?.message}") })
     }
 
     fun setThirdPartyBlock(on: Boolean) {

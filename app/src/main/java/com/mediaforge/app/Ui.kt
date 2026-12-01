@@ -976,6 +976,7 @@ private fun PermDialog(a: GeckoHost.PermAsk) {
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ExtensionsSheet(act: Activity, onClose: () -> Unit) {
     var list by remember { mutableStateOf<List<WebExtension>>(emptyList()) }
