@@ -108,7 +108,7 @@ object GeckoHost {
         override fun onBrowserAction(extension: WebExtension, session: GeckoSession?, action: WebExtension.Action) {
             if (session != null) return
             actions[extension.id] = action
-            action.icon?.get(96)?.accept({ b -> if (b != null) icons[extension.id] = b }, { })
+            action.icon?.getBitmap(96)?.accept({ b -> if (b != null) icons[extension.id] = b }, { })
         }
         override fun onOpenPopup(extension: WebExtension, action: WebExtension.Action): GeckoResult<GeckoSession>? = openPopup(extension)
         override fun onTogglePopup(extension: WebExtension, action: WebExtension.Action): GeckoResult<GeckoSession>? = openPopup(extension)
