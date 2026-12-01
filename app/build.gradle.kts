@@ -18,9 +18,10 @@ android {
         targetSdk = 35
         versionCode = (System.currentTimeMillis() / 60000).toInt() // naik otomatis tiap build -> selalu bisa update
         versionName = "3.0." + SimpleDateFormat("yyMMdd.HHmm").format(Date())
+        ndk { abiFilters += "arm64-v8a" } // GeckoView: hanya arm64 agar APK lebih kecil
     }
     signingConfigs { create("gatra") { storeFile = file("gatra.keystore"); storePassword = "gatrasearch"; keyAlias = "gatra"; keyPassword = "gatrasearch" } }
-    buildTypes {
+    buildTypes { // kunci tetap -> semua build bisa saling memperbarui
         release { signingConfig = signingConfigs.getByName("gatra") }
         debug { signingConfig = signingConfigs.getByName("gatra") }
     }
@@ -42,4 +43,5 @@ dependencies {
     implementation("androidx.webkit:webkit:1.11.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jsoup:jsoup:1.17.2")
+    implementation("org.mozilla.geckoview:geckoview-omni:139.0.20250609112858")
 }

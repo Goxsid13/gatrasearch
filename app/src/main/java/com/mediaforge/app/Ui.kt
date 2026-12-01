@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
+import org.mozilla.geckoview.GeckoView
 import android.graphics.BitmapFactory
 import android.content.ContentUris
 import android.net.Uri
@@ -352,7 +353,7 @@ private fun DetectedVideoStream.fmt() = when (type) {
 private var player by mutableStateOf<Pair<Uri, String>?>(null)
 private var searchEngine = "google"
 private fun engName(k: String) = when (k) { "bing" -> "Bing"; "ddg" -> "DuckDuckGo"; "gatra" -> "Gatra"; else -> "Google" }
-private fun engUrl(k: String) = when (k) { "bing" -> "https://www.bing.com/search?q="; "ddg" -> "https://duckduckgo.com/?q="; "gatra" -> "https://gatra.local/search?q="; else -> "https://www.google.com/search?q=" }
+private fun engUrl(k: String) = when (k) { "bing" -> "https://www.bing.com/search?q="; "ddg" -> "https://duckduckgo.com/?q="; "gatra" -> GatraServer.base() + "/search?q="; else -> "https://www.google.com/search?q=" }
 
 private fun String.toUrl() = when {
     startsWith("http://") && forceHttps -> "https://" + removePrefix("http://")
@@ -899,7 +900,7 @@ private fun SettingsScreen(
 }
 
 // ---------- Layar utama ----------
-private class WTab(val id: String, val web: WebView, val client: SniffingClient) {
+private class WTab(val id: String, val web: GWeb, val client: GWeb) {
     var home by mutableStateOf(true)
     var url by mutableStateOf("")
     var title by mutableStateOf("Halaman baru")
@@ -942,13 +943,12 @@ private fun ToolBtn(c: Color, onClick: () -> Unit, content: @Composable () -> Un
 
 /** Ambil cuplikan halaman untuk kartu di pengalih halaman. */
 private fun snap(t: WTab) {
-    runCatching {
-        val w = t.web.width; val h = t.web.height
-        if (t.home || w <= 0 || h <= 0) return
-        val sc = 420f / w
-        val bmp = Bitmap.createBitmap(420, (h * sc).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-        val cv = android.graphics.Canvas(bmp); cv.scale(sc, sc); t.web.draw(cv)
-        t.thumb = bmp
+    if (t.home) return
+    GeckoHost.snap(t.web) { b ->
+        runCatching {
+            val sc = 420f / b.width
+            t.thumb = Bitmap.createScaledBitmap(b, 420, (b.height * sc).toInt().coerceAtLeast(1), true)
+        }
     }
 }
 
@@ -1062,11 +1062,30 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     var barsOn by remember { mutableStateOf(true) }
     var tick by remember { mutableIntStateOf(0) }
     var editing by remember { mutableStateOf(false) }
-    val chrome = remember { FullscreenChrome(act) }
+    var fs by remember { mutableStateOf(false) }
     val tabs = remember { mutableStateListOf<WTab>() }
     var idx by remember { mutableIntStateOf((vm.prefs.str("tabidx").toIntOrNull() ?: 0).coerceIn(0, (vm.prefs.list("tabs").size - 1).coerceIn(0, 7))) }
     fun cur() = tabs.getOrNull(idx)
     fun toast(s: String) = Toast.makeText(act, s, Toast.LENGTH_SHORT).show()
+    val gv = remember {
+        GeckoHost.init(act)
+        GeckoView(act).also { GeckoHost.view = it }
+    }
+    remember {
+        var sy = 0f; var wasOn = true; var atTop = false; var done = false
+        gv.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { sy = e.y; wasOn = barsOn; atTop = (cur()?.web?.scrollY ?: 0) == 0; done = false; tick++ }
+                MotionEvent.ACTION_MOVE -> if (!done && wasOn && barsOn && (e.y - sy < -30f || (e.y - sy > 30f && !atTop))) { barsOn = false }
+                else if (!done && e.y - sy > 140f) {
+                    if (!wasOn) { barsOn = true; tick++; done = true }          // tarikan pertama: tampilkan bar & kolom link
+                    else if (atTop && e.y - sy > 320f) { cur()?.web?.reload(); done = true; toast("Memuat ulang…") } // sudah di paling atas: refresh
+                }
+            }
+            false
+        }
+        0
+    }
     fun saveTabs() {
         if (incog) return
         vm.prefs.setList("tabs", tabs.map { if (it.home || !it.url.startsWith("http")) "-" else it.url })
@@ -1077,8 +1096,9 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
 
     fun newTab(): WTab {
         lateinit var t: WTab
-        val c = SniffingClient(
-            onAd = { vm.ads++ }, onStream = { s -> if (cur() === t) vm.onStream(s) },
+        val g = GWeb(act,
+            onAd = { vm.ads++ },
+            onStream = { s -> if (cur() === t) vm.onStream(s) },
             onPage = { u ->
                 t.url = u; t.home = false; saveTabs()
                 if (cur() === t) {
@@ -1087,23 +1107,11 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
                 }
             },
             onLoading = { if (cur() === t) pageLoading = it },
-            onMeta = { ti, th -> if (ti.isNotBlank()) t.title = ti; if (cur() === t) vm.onMeta(ti, th) }
+            onMeta = { ti, th -> if (ti.isNotBlank()) t.title = ti; if (cur() === t) vm.onMeta(ti, th) },
+            onFull = { on -> fs = on; if (on) barsOn = false }
         )
-        val w = WebView(act); w.setup(c, chrome)
-        var sy = 0f; var wasOn = true; var atTop = false; var done = false
-        w.setOnTouchListener { _, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { sy = e.y; wasOn = barsOn; atTop = w.scrollY == 0; done = false; tick++ }
-                MotionEvent.ACTION_MOVE -> if (!done && wasOn && barsOn && (e.y - sy < -30f || (e.y - sy > 30f && !atTop))) { barsOn = false }
-                else if (!done && e.y - sy > 140f) {
-                    if (!wasOn) { barsOn = true; tick++; done = true }          // tarikan pertama: tampilkan bar & kolom link
-                    else if (atTop && e.y - sy > 320f) { w.reload(); done = true; toast("Memuat ulang…") } // sudah di paling atas: refresh
-                }
-            }
-            false
-        }
-        t = WTab(UUID.randomUUID().toString(), w, c)
-        c.adBlock = adOn; c.allow = allow; c.httpsOnly = httpsOnly
+        t = WTab(UUID.randomUUID().toString(), g, g)
+        g.adBlock = adOn; g.allow = allow; g.httpsOnly = httpsOnly
         return t
     }
     remember {
@@ -1123,7 +1131,7 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     fun closeTab(i: Int) {
         val t = tabs.removeAt(i)
         if (i < idx) idx--
-        t.web.stopLoading(); (t.web.parent as? ViewGroup)?.removeView(t.web); t.web.destroy()
+        t.web.destroy()
         if (tabs.isEmpty()) tabs += newTab()
         idx = idx.coerceIn(0, tabs.lastIndex); vm.reset(); input = cur()?.url ?: ""; ensureLoaded(); saveTabs()
     }
@@ -1134,17 +1142,14 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
         tabs.forEach {
             it.client.adBlock = adOn; it.client.allow = allow; it.client.httpsOnly = httpsOnly
             it.client.proxyUser = if (vpnOn) pUser else ""; it.client.proxyPass = pPass
-            CookieManager.getInstance().setAcceptThirdPartyCookies(it.web, !tpBlock)
         }
+        GeckoHost.setThirdPartyBlock(tpBlock)
         vm.prefs.apply {
             adBlock = adOn; setList("allow", allow.toList()); setBool("https", httpsOnly); setBool("tp", tpBlock)
             setBool("incog", incog); setBool("vpn", vpnOn); setStr("proxy", proxy); setStr("puser", pUser); setStr("ppass", pPass); setStr("engine", engine)
         }
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) runCatching {
-            val pc = ProxyController.getInstance(); val ex = Executor { r -> r.run() }
-            if (vpnOn && proxy.isNotBlank()) pc.setProxyOverride(ProxyConfig.Builder().addProxyRule(proxy.trim()).build(), ex) {}
-            else if (Doh.enabled) pc.setProxyOverride(ProxyConfig.Builder().addProxyRule("127.0.0.1:${DohProxy.start()}").build(), ex) {}
-            else pc.clearProxyOverride(ex) {}
+        runCatching {
+            GeckoHost.proxyRule = if (vpnOn && proxy.isNotBlank()) proxy.trim() else if (Doh.enabled) "127.0.0.1:${DohProxy.start()}" else ""
         }
     }
 
@@ -1152,14 +1157,14 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     val onPage = tab == Tab.BROWSER && c != null && !c.home
     // Saat bar alamat tampil, halaman web turun seukuran bar (tidak tertutup); bar hilang -> halaman kembali penuh.
     val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val webTop by animateDpAsState(if (onPage && barsOn) topInset + 54.dp else 0.dp, label = "webTop")
+    val webTop by animateDpAsState(if (onPage && barsOn && !fs) topInset + 54.dp else 0.dp, label = "webTop")
     // Bar atas/bawah hilang otomatis setelah 4 detik tidak dipakai
     LaunchedEffect(tick, barsOn, onPage, editing, showTools, showTabs) {
         if (onPage && barsOn && !editing && !showTools && !showTabs) { delay(4000); barsOn = false }
     }
     BackHandler {
         when {
-            chrome.active -> chrome.onHideCustomView()
+            fs -> cur()?.web?.exitFs()
             showTabs -> showTabs = false
             tab != Tab.BROWSER -> tab = Tab.BROWSER
             c != null && c.home && c.url.startsWith("http") -> c.home = false
@@ -1175,7 +1180,10 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     Box(Modifier.fillMaxSize().background(Bg)) {
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                c?.let { t -> key(t.id) { AndroidView({ t.web }, Modifier.fillMaxSize().padding(top = webTop), update = { it.visibility = if (onPage && !showTabs) View.VISIBLE else View.INVISIBLE }) } }
+                if (c != null) AndroidView({ gv }, Modifier.fillMaxSize().padding(top = webTop), update = { v ->
+                    if (v.session !== c.web.session) runCatching { v.setSession(c.web.session) }
+                    v.visibility = if (onPage && !showTabs) View.VISIBLE else View.INVISIBLE
+                })
                 when (tab) {
                     Tab.BROWSER -> if (c?.home == true) HomeScreen({ u -> go(u) }, vm.tasks, { tab = Tab.DOWNLOADS }, c?.url?.takeIf { it.startsWith("http") }, { c?.home = false },
                         shortcuts,
@@ -1195,14 +1203,14 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
                         act, adOn, { adOn = it }, vm.ads, { vm.ads = 0 }, allow, { allow = allow - it },
                         httpsOnly, { httpsOnly = it }, tpBlock, { tpBlock = it }, incog, { incog = it }, vpnOn, { vpnOn = it }, proxy, { proxy = it },
                         pUser, pPass, { a, b -> pUser = a; pPass = b }, engine, { engine = it },
-                        { CookieManager.getInstance().removeAllCookies(null); CookieManager.getInstance().flush(); toast("Cookie dihapus") },
+                        { GeckoHost.clearCookies(); toast("Cookie dihapus") },
                         { tabs.forEach { it.web.clearCache(true) }; toast("Cache dihapus") },
                         { vm.prefs.setList("hist", emptyList()); history = emptyList() }, { vm.prefs.setList("bm", emptyList()); bookmarks = emptyList() },
                         saveTree, { treePicker.launch(null) }, { saveTree = ""; vm.prefs.setStr("tree", "") }, vm.prefs)
                 }
                 if (onPage && c != null) {
                     if (pageLoading && !barsOn) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp).align(Alignment.TopCenter))
-                    androidx.compose.animation.AnimatedVisibility(barsOn, Modifier.align(Alignment.TopCenter), enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
+                    androidx.compose.animation.AnimatedVisibility(barsOn && !fs, Modifier.align(Alignment.TopCenter), enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
                         Column(Modifier.fillMaxWidth().background(Sf).statusBarsPadding()) {
                             Surface(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp).height(40.dp), shape = RoundedCornerShape(20.dp), color = SfHi) {
                                 Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1223,7 +1231,7 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
                             if (pageLoading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp)) else Spacer(Modifier.height(2.dp))
                         }
                     }
-                    androidx.compose.animation.AnimatedVisibility(barsOn, Modifier.align(Alignment.BottomCenter), enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
+                    androidx.compose.animation.AnimatedVisibility(barsOn && !fs, Modifier.align(Alignment.BottomCenter), enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
                         Row(Modifier.fillMaxWidth().background(Sf).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                             BarBtn({ if (c.web.canGoBack()) c.web.goBack() else c.home = true }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali", Modifier.size(22.dp), tint = BarIc) }
                             BarBtn({ c.home = true }) { Icon(Icons.Default.Home, "Beranda", Modifier.size(22.dp), tint = BarIc) }
@@ -1287,21 +1295,12 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
             SwitchRow("DNS aman (situs terblokir)", null, Doh.enabled, Blue) { Doh.toggle(it) }
             SwitchRow("Mode desktop", null, desktop, Blue) { d ->
                 desktop = d
-                cur()?.web?.let { w -> w.settings.userAgentString = if (d) DESKTOP_UA else null; w.settings.useWideViewPort = true; w.settings.loadWithOverviewMode = true; cur()?.client?.desktop = d; w.reload() }
+                cur()?.web?.let { w -> w.desktop = d; w.reload() }
             }
             val web = input.startsWith("http")
-            ActionBtn("Salin cookie situs ini", Blue, enabled = web) {
-                val ck = CookieManager.getInstance().getCookie(input).orEmpty()
-                act.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("cookie", ck))
-                toast(if (ck.isEmpty()) "Tidak ada cookie" else "Cookie disalin")
-            }
-            ActionBtn("Hapus cookie situs ini", Blue, enabled = web) {
-                val cm = CookieManager.getInstance()
-                cm.getCookie(input)?.split(";")?.forEach { cm.setCookie(input, "${it.substringBefore("=").trim()}=; Max-Age=0") }
-                cm.flush(); toast("Cookie situs dihapus")
-            }
+            ActionBtn("Hapus cookie situs ini", Blue, enabled = web) { GeckoHost.clearHost(hostOf(input)); toast("Data situs dihapus") }
             ActionBtn("Hapus cache & semua cookie", Blue) {
-                CookieManager.getInstance().removeAllCookies(null); tabs.forEach { it.web.clearCache(true) }; toast("Dibersihkan")
+                GeckoHost.clearCookies(); GeckoHost.clearCache(); toast("Dibersihkan")
             }
             ActionBtn("Bookmark halaman ini", Blue, enabled = web) {
                 vm.prefs.push("bm", input); bookmarks = vm.prefs.list("bm"); showTools = false; toast("Ditambahkan ke bookmark")

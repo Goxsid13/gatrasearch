@@ -220,7 +220,7 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
         return "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><style>$CSS</style></head><body><div class=w><div class=lg>gatra<i></i></div><div class=sb>SEARCH</div><p style='margin-top:20px;line-height:1.6'>${t.h()}</p><a class=t href='/'>Kembali</a></div></body></html>"
     }
 
-    fun serve(c: Context, u: Uri): WebResourceResponse {
+    fun html(c: Context, u: Uri): String {
         val cat = u.getQueryParameter("cat")?.takeIf { k -> cats.any { it.first == k } } ?: "all"
         val html = when (u.path) {
             "/search" -> u.getQueryParameter("q")?.trim().orEmpty().let { q ->
@@ -230,6 +230,6 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
             "/info" -> info(u.getQueryParameter("p"))
             else -> page("", "all", null)
         }
-        return WebResourceResponse("text/html", "utf-8", 200, "OK", mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(html.toByteArray()))
+        return html
     }
 }

@@ -1,0 +1,267 @@
+package com.mediaforge.app
+
+import android.app.Activity
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONObject
+import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.ContentBlocking
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.StorageController
+import org.mozilla.geckoview.WebExtension
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+
+/** Satu GeckoRuntime untuk seluruh aplikasi + ekstensi bawaan (deteksi video, proxy/DNS aman). */
+object GeckoHost {
+    lateinit var ctx: Context
+    lateinit var rt: GeckoRuntime
+    var view: GeckoView? = null
+    var ext: WebExtension? = null
+    val tabs = mutableListOf<GWeb>()
+    @Volatile var proxyRule = "" // "host:port" atau kosong
+
+    private val bg = object : WebExtension.MessageDelegate {
+        override fun onMessage(nativeApp: String, message: Any, sender: WebExtension.MessageSender): GeckoResult<Any>? {
+            val m = message as? JSONObject ?: return null
+            when (m.optString("k")) {
+                "cfg" -> return GeckoResult.fromValue<Any>(JSONObject().put("p", proxyRule))
+                "s" -> {
+                    val top = m.optString("top")
+                    val shown = view?.session
+                    val t = tabs.firstOrNull { it.url == top } ?: tabs.firstOrNull { it.session === shown }
+                    t?.stream(m)
+                }
+            }
+            return null
+        }
+    }
+
+    fun init(c: Context) {
+        if (::rt.isInitialized) return
+        ctx = c.applicationContext
+        rt = GeckoRuntime.create(ctx)
+        rt.settings.contentBlocking.setAntiTracking(ContentBlocking.AntiTracking.DEFAULT or ContentBlocking.AntiTracking.CRYPTOMINING)
+        rt.webExtensionController.ensureBuiltIn("resource://android/assets/mf/", "mf@gatra.search").accept({ e ->
+            if (e != null) { ext = e; e.setMessageDelegate(bg, "browser"); tabs.toList().forEach { it.attach(e) } }
+        }, { })
+    }
+
+    fun setThirdPartyBlock(on: Boolean) {
+        rt.settings.contentBlocking.cookieBehavior =
+            if (on) ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY else ContentBlocking.CookieBehavior.ACCEPT_ALL
+    }
+    fun clearCookies() { rt.storageController.clearData(StorageController.ClearFlags.COOKIES) }
+    fun clearCache() { rt.storageController.clearData(StorageController.ClearFlags.ALL_CACHES) }
+    fun clearHost(host: String) {
+        if (host.isNotBlank()) rt.storageController.clearDataFromHost(host, StorageController.ClearFlags.COOKIES or StorageController.ClearFlags.DOM_STORAGES)
+    }
+
+    /** Cuplikan halaman (hanya untuk tab yang sedang tampil). */
+    fun snap(t: GWeb, done: (Bitmap) -> Unit) {
+        val v = view ?: return
+        if (v.session !== t.session) return
+        v.capturePixels().accept({ b -> if (b != null) done(b) }, { })
+    }
+}
+
+/** Satu tab = satu GeckoSession. API sengaja dibuat mirip WebView agar UI tidak banyak berubah. */
+class GWeb(
+    private val act: Activity,
+    private val onAd: () -> Unit,
+    private val onStream: (DetectedVideoStream) -> Unit,
+    private val onPage: (String) -> Unit,
+    private val onLoading: (Boolean) -> Unit,
+    private val onMeta: (String, String) -> Unit,
+    private val onFull: (Boolean) -> Unit
+) {
+    val session = GeckoSession()
+    @Volatile var adBlock = true
+        set(v) { field = v; applyTp() }
+    @Volatile var allow: Set<String> = emptySet()
+        set(v) { field = v; applyTp() }
+    @Volatile var httpsOnly = false
+    @Volatile var proxyUser = ""
+    @Volatile var proxyPass = ""
+    var desktop = false
+        set(v) {
+            field = v
+            session.settings.userAgentMode = if (v) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+            session.settings.viewportMode = if (v) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+        }
+    @Volatile var url = ""
+        private set
+    var scrollY = 0
+        private set
+    private var canBack = false
+    private var pTitle = ""
+    private var pThumb = ""
+    private val siteSuffix = Regex("""\s*[-|–—]\s*[\w.]+\.\w{2,}\s*$""")
+    private val rx = Regex("""\.(mp4|webm|mkv|mov|m3u8|mpd)(\?|$)""", RegexOption.IGNORE_CASE)
+    private val segRx = Regex("""(^|[/_.-])(seg(ment)?|frag(ment)?|chunk|init)[-_]?\d*\.(mp4|m4s)""", RegexOption.IGNORE_CASE)
+    private val okSchemes = setOf("http", "https", "about", "data", "blob", "resource", "jar", "moz-extension")
+
+    private fun active() = adBlock && hostOf(url) !in allow
+    private fun applyTp() { session.settings.useTrackingProtection = active() }
+    private fun isLocal(u: String) = u.startsWith("http://127.0.0.1") || u.startsWith("http://localhost")
+    private fun deny(): GeckoResult<AllowOrDeny> = GeckoResult.fromValue(AllowOrDeny.DENY)
+
+    fun canGoBack() = canBack
+    fun loadUrl(u: String) { session.load(GeckoSession.Loader().uri(u)) }
+    fun reload() { session.reload() }
+    fun stopLoading() { session.stop() }
+    fun goBack() { session.goBack() }
+    fun goForward() { session.goForward() }
+    fun exitFs() { session.exitFullScreen() }
+    fun clearCache(all: Boolean) { GeckoHost.clearCache() }
+    fun destroy() {
+        GeckoHost.tabs.remove(this)
+        val v = GeckoHost.view
+        if (v != null && v.session === session) v.releaseSession()
+        session.close()
+    }
+
+    private fun meta(title: String, thumb: String) {
+        val t = title.replace(siteSuffix, "").trim()
+        if (t.isNotEmpty()) pTitle = t
+        if (thumb.startsWith("http")) pThumb = thumb
+        onMeta(pTitle, pThumb)
+    }
+
+    fun stream(m: JSONObject) = report(m.optString("u"), m.optString("ct"), m.optString("ck"), m.optString("ua"))
+
+    private fun report(u: String, ctype: String, ck: String = "", ua: String = "") {
+        val ext = rx.find(u)?.groupValues?.get(1)?.lowercase()
+        val seg = segRx.containsMatchIn(u.substringBefore('?'))
+        val t = when {
+            ctype.contains("mpegurl", true) || ext == "m3u8" -> StreamType.HLS
+            ctype.contains("dash+xml", true) || ext == "mpd" -> StreamType.DASH
+            ext != null && !seg -> StreamType.DIRECT
+            ctype.startsWith("video/", true) && !seg -> StreamType.DIRECT
+            else -> return
+        }
+        onStream(DetectedVideoStream(u, t, mapOf("Cookie" to ck, "Referer" to url, "User-Agent" to ua), url, pTitle, pThumb))
+    }
+
+    private fun setFs(f: Boolean) {
+        act.requestedOrientation = if (f) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val ic = WindowCompat.getInsetsController(act.window, act.window.decorView)
+        if (f) {
+            ic.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            ic.hide(WindowInsetsCompat.Type.systemBars())
+        } else ic.show(WindowInsetsCompat.Type.systemBars())
+        onFull(f)
+    }
+
+    fun attach(e: WebExtension) { session.webExtensionController.setMessageDelegate(e, cs, "browser") }
+
+    private val cs = object : WebExtension.MessageDelegate {
+        override fun onMessage(nativeApp: String, message: Any, sender: WebExtension.MessageSender): GeckoResult<Any>? {
+            val m = message as? JSONObject ?: return null
+            when (m.optString("k")) {
+                "m" -> meta(m.optString("t"), m.optString("p"))
+                "v" -> report(m.optString("u"), "")
+            }
+            return null
+        }
+    }
+
+    private val nav = object : GeckoSession.NavigationDelegate {
+        override fun onLocationChange(s: GeckoSession, u: String?, perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>, hasUserGesture: Boolean) {
+            if (u == null) return
+            url = u; applyTp(); onPage(u)
+        }
+        override fun onCanGoBack(s: GeckoSession, b: Boolean) { canBack = b }
+        override fun onLoadRequest(s: GeckoSession, r: GeckoSession.NavigationDelegate.LoadRequest): GeckoResult<AllowOrDeny>? {
+            val u = r.uri
+            val sc = u.substringBefore(':').lowercase()
+            if (u.startsWith("https://gatra.local/")) { loadUrl(GatraServer.base() + u.removePrefix("https://gatra.local")); return deny() }
+            if (u.startsWith("http://127.0.0.1:") && !u.startsWith(GatraServer.base())) {
+                loadUrl(GatraServer.base() + "/" + u.substringAfter("http://127.0.0.1:").substringAfter('/')); return deny()
+            }
+            if (sc !in okSchemes) return deny()
+            if (httpsOnly && sc == "http" && !isLocal(u)) { loadUrl("https://" + u.removePrefix("http://")); return deny() }
+            if (r.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW) {
+                if (active() && !r.hasUserGesture) { onAd(); return deny() }
+                loadUrl(u); return deny()
+            }
+            return null
+        }
+        override fun onNewSession(s: GeckoSession, uri: String): GeckoResult<GeckoSession>? = GeckoResult.fromValue<GeckoSession>(null)
+    }
+
+    private val prog = object : GeckoSession.ProgressDelegate {
+        override fun onPageStart(s: GeckoSession, u: String) { pTitle = ""; pThumb = ""; onLoading(true) }
+        override fun onPageStop(s: GeckoSession, success: Boolean) { onLoading(false) }
+    }
+
+    private val cont = object : GeckoSession.ContentDelegate {
+        override fun onTitleChange(s: GeckoSession, t: String?) { if (!t.isNullOrBlank()) meta(t, "") }
+        override fun onFullScreen(s: GeckoSession, f: Boolean) { setFs(f) }
+    }
+
+    private val scr = object : GeckoSession.ScrollDelegate {
+        override fun onScrollChanged(s: GeckoSession, x: Int, y: Int) { scrollY = y }
+    }
+
+    private val blk = object : ContentBlocking.Delegate {
+        override fun onContentBlocked(s: GeckoSession, e: ContentBlocking.BlockEvent) { onAd() }
+    }
+
+    init {
+        GeckoHost.init(act)
+        session.navigationDelegate = nav
+        session.progressDelegate = prog
+        session.contentDelegate = cont
+        session.scrollDelegate = scr
+        session.contentBlockingDelegate = blk
+        session.open(GeckoHost.rt)
+        GeckoHost.tabs += this
+        GeckoHost.ext?.let { attach(it) }
+    }
+}
+
+/** Server HTTP kecil di 127.0.0.1 yang melayani halaman GatraSearch (tanpa domain, tanpa server luar). */
+object GatraServer {
+    @Volatile private var port = 0
+
+    @Synchronized fun base(): String {
+        if (port == 0) {
+            val ss = try { ServerSocket(47831, 50, InetAddress.getByName("127.0.0.1")) } catch (e: Exception) { ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")) }
+            port = ss.localPort
+            Thread {
+                while (true) {
+                    val s = try { ss.accept() } catch (e: Exception) { break }
+                    Thread { handle(s) }.start()
+                }
+            }.apply { isDaemon = true }.start()
+        }
+        return "http://127.0.0.1:$port"
+    }
+
+    private fun handle(sock: Socket) = sock.use { s ->
+        try {
+            s.soTimeout = 10000
+            val rd = s.getInputStream().bufferedReader()
+            val line = rd.readLine() ?: return@use
+            while (true) { val h = rd.readLine() ?: break; if (h.isEmpty()) break }
+            val target = line.split(" ").getOrNull(1) ?: "/"
+            val u = Uri.parse("http://127.0.0.1$target")
+            val fav = u.path == "/favicon.ico"
+            val body = if (fav) ByteArray(0) else Gatra.html(GeckoHost.ctx, u).toByteArray()
+            val out = s.getOutputStream()
+            out.write("HTTP/1.1 ${if (fav) "404 Not Found" else "200 OK"}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray())
+            out.write(body); out.flush()
+        } catch (_: Exception) {}
+    }
+}
