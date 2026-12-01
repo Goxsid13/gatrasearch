@@ -169,22 +169,22 @@ object Gatra {
 
     private fun bing(q: String, first: Int = 1): List<R> {
         val h = getBing("https://www.bing.com/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=$first") ?: return emptyList()
-        val doc = Jsoup.parse(h)
+        val doc = Jsoup.parse(h, "https://www.bing.com/")
         var out = doc.select("li.b_algo, #b_results > li:has(h2 > a)").mapNotNull { e ->
             val a = e.selectFirst("h2 a") ?: return@mapNotNull null
-            val u = unBing(a.attr("href")); if (!u.startsWith("http")) return@mapNotNull null
+            val u = unBing(a.absUrl("href")); if (!u.startsWith("http")) return@mapNotNull null
             R(u, a.text(), e.selectFirst(".b_caption p, p.b_lineclamp2, p.b_lineclamp3, p.b_lineclamp4, .b_algoSlug, .b_snippet")?.text() ?: "")
         }
         if (out.isEmpty()) { // cadangan: tata letak lain -> ambil semua judul h2 yang berisi tautan keluar
             out = doc.select("h2 a[href]").mapNotNull { a ->
-                val u = unBing(a.attr("href"))
+                val u = unBing(a.absUrl("href"))
                 if (!u.startsWith("http") || Uri.parse(u).host.orEmpty().endsWith("bing.com") || a.text().isBlank()) return@mapNotNull null
                 val box = a.closest("li") ?: a.parent()?.parent()
                 R(u, a.text(), box?.selectFirst("p, .b_caption, .b_snippet")?.text() ?: "")
             }.distinctBy { it.url }
         }
         if (out.isEmpty()) {
-            DebugLog.add("GATRA", "bing kosong: judul=${doc.title()} h2=${doc.select("h2").size} wadah=${doc.select("#b_results > *").take(6).joinToString { it.tagName() + "." + it.className() }}")
+            DebugLog.add("GATRA", "bing kosong: judul=${doc.title()} h2=${doc.select("h2").size} href=${doc.selectFirst("h2 a")?.attr("href")?.take(120)} wadah=${doc.select("#b_results > *").take(6).joinToString { it.tagName() + "." + it.className() }}")
             errs.add(if ("captcha" in h.lowercase()) "bing.com: meminta verifikasi" else "bing.com: hasil tidak dikenali")
         }
         return out
@@ -266,9 +266,9 @@ object Gatra {
 
     private fun news(q: String, page: Int): List<R> {
         val h = getBing("https://www.bing.com/news/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=${(page - 1) * 10 + 1}") ?: return emptyList()
-        return Jsoup.parse(h).select("div.news-card, div.newsitem").mapNotNull { e ->
+        return Jsoup.parse(h, "https://www.bing.com/").select("div.news-card, div.newsitem").mapNotNull { e ->
             val a = e.selectFirst("a.title") ?: return@mapNotNull null
-            R(unBing(a.attr("href")), a.text(), e.selectFirst(".snippet")?.text() ?: "")
+            R(unBing(a.absUrl("href")), a.text(), e.selectFirst(".snippet")?.text() ?: "")
         }
     }
 
