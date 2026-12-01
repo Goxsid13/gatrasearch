@@ -367,6 +367,11 @@ class GWeb(
             if (u.startsWith("http://127.0.0.1:") && !u.startsWith(GatraServer.base())) {
                 loadUrl(GatraServer.base() + "/" + u.substringAfter("http://127.0.0.1:").substringAfter('/')); return deny()
             }
+            if (sc.startsWith("http") && u.substringBefore('?').substringBefore('#').endsWith(".xpi")) {
+                DebugLog.add("EKSTENSI", "tautan .xpi dicegat: $u")
+                GeckoHost.extInstallXpi(u) { m -> android.os.Handler(android.os.Looper.getMainLooper()).post { android.widget.Toast.makeText(GeckoHost.ctx, m, android.widget.Toast.LENGTH_LONG).show() } }
+                return deny()
+            }
             if (sc !in okSchemes) return deny()
             if (httpsOnly && sc == "http" && !isLocal(u)) { loadUrl("https://" + u.removePrefix("http://")); return deny() }
             if (r.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW) {
