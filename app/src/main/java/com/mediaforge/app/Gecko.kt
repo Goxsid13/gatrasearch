@@ -8,6 +8,9 @@ import android.net.Uri
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import org.json.JSONObject
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.ContentBlocking
@@ -18,6 +21,7 @@ import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.StorageController
 import org.mozilla.geckoview.WebExtension
+import org.mozilla.geckoview.WebExtensionController
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -33,6 +37,59 @@ object GeckoHost {
     @Volatile var adOn = true // status Ad-Block untuk ekstensi (pemblokir permintaan)
     @Volatile var allowHosts: Set<String> = emptySet()
 
+    const val BUILTIN_ID = "mf@gatra.search"
+
+    /** Permintaan izin saat memasang ekstensi (dialog ditampilkan oleh UI). */
+    class PermAsk(val name: String, val perms: List<String>, val origins: List<String>, val result: GeckoResult<WebExtension.PermissionPromptResponse>)
+    var permAsk by mutableStateOf<PermAsk?>(null)
+
+    private val prompt = object : WebExtensionController.PromptDelegate {
+        override fun onInstallPromptRequest(extension: WebExtension, permissions: Array<String>, origins: Array<String>): GeckoResult<WebExtension.PermissionPromptResponse>? {
+            val r = GeckoResult<WebExtension.PermissionPromptResponse>()
+            DebugLog.add("EKSTENSI", "minta izin: ${extension.metaData.name} ${permissions.toList()} ${origins.toList()}")
+            permAsk = PermAsk(extension.metaData.name ?: extension.id, permissions.toList(), origins.toList(), r)
+            return r
+        }
+    }
+
+    fun extList(cb: (List<WebExtension>) -> Unit) {
+        rt.webExtensionController.list().accept({ l -> cb(l.orEmpty().sortedByDescending { it.id == BUILTIN_ID }) }, { t -> DebugLog.add("EKSTENSI", "gagal membaca daftar: ${t.message}"); cb(emptyList()) })
+    }
+    fun extSet(e: WebExtension, on: Boolean, done: () -> Unit) {
+        if (e.id == BUILTIN_ID) return
+        val c = rt.webExtensionController
+        (if (on) c.enable(e, WebExtensionController.EnableSource.USER) else c.disable(e, WebExtensionController.EnableSource.USER))
+            .accept({ DebugLog.add("EKSTENSI", "${e.metaData.name} ${if (on) "diaktifkan" else "dinonaktifkan"}"); done() }, { t -> DebugLog.add("EKSTENSI", "gagal ubah status: ${t.message}"); done() })
+    }
+    fun extRemove(e: WebExtension, done: () -> Unit) {
+        if (e.id == BUILTIN_ID || e.isBuiltIn) return
+        rt.webExtensionController.uninstall(e).accept({ DebugLog.add("EKSTENSI", "${e.metaData.name} dihapus"); done() }, { t -> DebugLog.add("EKSTENSI", "gagal hapus: ${t.message}"); done() })
+    }
+    /** Pasang dari tautan AMO (halaman add-on) atau tautan langsung .xpi. [msg] dipanggil dengan hasil. */
+    fun extInstallUrl(link: String, msg: (String) -> Unit) {
+        val l = link.trim()
+        val slug = Regex("""addons\.mozilla\.org/[^?#]*?/addon/([^/?#]+)""").find(l)?.groupValues?.get(1)
+        val xpi = when {
+            slug != null -> "https://addons.mozilla.org/firefox/downloads/latest/$slug/latest.xpi"
+            l.startsWith("http") && l.substringBefore('?').endsWith(".xpi") -> l
+            else -> { msg("Tautan tidak dikenali. Gunakan tautan addons.mozilla.org atau .xpi"); return }
+        }
+        install(xpi, msg)
+    }
+    fun extInstallFile(u: Uri, msg: (String) -> Unit) {
+        try {
+            val f = java.io.File(ctx.cacheDir, "pasang.xpi")
+            ctx.contentResolver.openInputStream(u)!!.use { i -> f.outputStream().use { o -> i.copyTo(o) } }
+            install(Uri.fromFile(f).toString(), msg)
+        } catch (e: Exception) { DebugLog.add("EKSTENSI", "baca file gagal: ${e.message}"); msg("Gagal membaca file: ${e.message}") }
+    }
+    private fun install(uri: String, msg: (String) -> Unit) {
+        DebugLog.add("EKSTENSI", "memasang $uri")
+        rt.webExtensionController.install(uri, WebExtensionController.INSTALLATION_METHOD_MANAGER).accept(
+            { e -> DebugLog.add("EKSTENSI", "terpasang: ${e?.metaData?.name}"); msg("Terpasang: ${e?.metaData?.name ?: ""}") },
+            { t -> DebugLog.add("EKSTENSI", "gagal pasang: ${t.message}"); msg(if (permAsk == null && t.message?.contains("USER_CANCELED") == true) "Dibatalkan" else "Gagal memasang: ${t.message}") })
+    }
+
     private val bg = object : WebExtension.MessageDelegate {
         override fun onMessage(nativeApp: String, message: Any, sender: WebExtension.MessageSender): GeckoResult<Any>? {
             val m = message as? JSONObject ?: return null
@@ -41,10 +98,12 @@ object GeckoHost {
                 "b" -> {
                     val sh = view?.session
                     val tb = tabs.firstOrNull { it.session === sh }
+                    DebugLog.add("ADBLOCK", "diblokir +${m.optInt("n", 1)}")
                     repeat(m.optInt("n", 1).coerceIn(1, 100)) { tb?.adBlocked() }
                 }
                 "s" -> {
                     val top = m.optString("top")
+                    DebugLog.add("VIDEO", "aliran terdeteksi: ${m.optString("u").take(300)}")
                     val shown = view?.session
                     val t = tabs.firstOrNull { it.url == top } ?: tabs.firstOrNull { it.session === shown }
                     t?.stream(m)
@@ -58,10 +117,11 @@ object GeckoHost {
         if (::rt.isInitialized) return
         ctx = c.applicationContext
         rt = GeckoRuntime.create(ctx)
+        rt.webExtensionController.promptDelegate = prompt
         rt.settings.contentBlocking.setAntiTracking(ContentBlocking.AntiTracking.DEFAULT or ContentBlocking.AntiTracking.CRYPTOMINING)
         rt.webExtensionController.ensureBuiltIn("resource://android/assets/mf/", "mf@gatra.search").accept({ e ->
-            if (e != null) { ext = e; e.setMessageDelegate(bg, "browser"); tabs.toList().forEach { it.attach(e) } }
-        }, { })
+            if (e != null) { ext = e; e.setMessageDelegate(bg, "browser"); tabs.toList().forEach { it.attach(e) }; DebugLog.add("EKSTENSI", "Gatra Helper termuat") }
+        }, { t -> DebugLog.add("EKSTENSI", "gagal memuat Gatra Helper: ${t.message}") })
     }
 
     fun setThirdPartyBlock(on: Boolean) {
@@ -187,6 +247,7 @@ class GWeb(
     private val nav = object : GeckoSession.NavigationDelegate {
         override fun onLocationChange(s: GeckoSession, u: String?, perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>, hasUserGesture: Boolean) {
             if (u == null || u.startsWith("about:")) return
+            DebugLog.add("NAV", u)
             url = u; applyTp(); onPage(u)
         }
         override fun onCanGoBack(s: GeckoSession, b: Boolean) { canBack = b }
@@ -209,8 +270,8 @@ class GWeb(
     }
 
     private val prog = object : GeckoSession.ProgressDelegate {
-        override fun onPageStart(s: GeckoSession, u: String) { pTitle = ""; pThumb = ""; onLoading(true) }
-        override fun onPageStop(s: GeckoSession, success: Boolean) { onLoading(false) }
+        override fun onPageStart(s: GeckoSession, u: String) { DebugLog.add("MUAT", "mulai $u"); pTitle = ""; pThumb = ""; onLoading(true) }
+        override fun onPageStop(s: GeckoSession, success: Boolean) { DebugLog.add("MUAT", "selesai ok=$success"); onLoading(false) }
     }
 
     private val cont = object : GeckoSession.ContentDelegate {

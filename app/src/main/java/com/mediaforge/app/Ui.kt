@@ -75,6 +75,8 @@ import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.widget.Toast
+import androidx.compose.ui.text.input.KeyboardType
+import org.mozilla.geckoview.WebExtension
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -135,6 +137,7 @@ private fun treeLabel(s: String): String = runCatching {
     val id = DocumentsContract.getTreeDocumentId(Uri.parse(s)); val vol = id.substringBefore(":"); val path = id.substringAfter(":", "")
     (if (vol == "primary") "Memori internal" else "SD card ($vol)") + if (path.isEmpty()) "" else " / $path"
 }.getOrDefault(s)
+private val IcPuzzle = vec("pz", "M20.5,11H19V7c0,-1.1 -0.9,-2 -2,-2h-4V3.5C13,2.12 11.88,1 10.5,1S8,2.12 8,3.5V5H4c-1.1,0 -1.99,0.9 -1.99,2v3.8H3.5c1.49,0 2.7,1.21 2.7,2.7s-1.21,2.7 -2.7,2.7H2V20c0,1.1 0.9,2 2,2h3.8v-1.5c0,-1.49 1.21,-2.7 2.7,-2.7 1.49,0 2.7,1.21 2.7,2.7V22H17c1.1,0 2,-0.9 2,-2v-4h1.5c1.38,0 2.5,-1.12 2.5,-2.5S21.88,11 20.5,11z")
 private val IcShield = vec("sh", "M12,1L3,5v6c0,5.55 3.84,10.74 9,12 5.16,-1.26 9,-6.45 9,-12V5L12,1z")
 
 // ---------- Thumbnail ----------
@@ -892,10 +895,180 @@ private fun SettingsScreen(
                 ActionBtn("Hapus bookmark", Blue, Modifier.weight(1f), onClick = onClearBm)
             }
         }
+        Section("Log Debug", Blue, Icons.Default.Info) {
+            var showLog by remember { mutableStateOf(false) }
+            val n = DebugLog.rev.let { DebugLog.count() }
+            Text("$n baris tercatat: navigasi, muat halaman, video terdeteksi, iklan diblokir, unduhan, pengaturan, dan crash.", style = MaterialTheme.typography.bodySmall, color = Muted)
+            var diagTxt by remember { mutableStateOf<String?>(null) }
+            var diagBusy by remember { mutableStateOf(false) }
+            ActionBtn(if (diagBusy) "Menguji…" else "Cek semua fitur", Blue, enabled = !diagBusy) {
+                diagBusy = true
+                Thread { val r = Gatra.diag(act); act.runOnUiThread { diagTxt = r; diagBusy = false } }.start()
+            }
+            diagTxt?.let { t -> AlertDialog({ diagTxt = null }, confirmButton = { TextButton({ diagTxt = null }) { Text("Tutup") } }, title = { Text("Hasil uji") },
+                text = { Text(t, fontSize = 12.sp, lineHeight = 17.sp) }) }
+            ActionBtn("Lihat log", Blue) { showLog = true }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionBtn("Salin", Blue, Modifier.weight(1f)) {
+                    (act.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("log", DebugLog.text()))
+                    android.widget.Toast.makeText(act, "Log disalin", android.widget.Toast.LENGTH_SHORT).show()
+                }
+                ActionBtn("Bagikan", Blue, Modifier.weight(1f)) {
+                    runCatching {
+                        act.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, DebugLog.text().takeLast(150_000)) }, "Bagikan log"))
+                    }
+                }
+                ActionBtn("Hapus", Blue, Modifier.weight(1f)) { DebugLog.clear() }
+            }
+            if (showLog) {
+                val ls = rememberScrollState()
+                val txt = DebugLog.rev.let { DebugLog.text(400) }
+                LaunchedEffect(txt) { ls.scrollTo(ls.maxValue) }
+                AlertDialog(
+                    onDismissRequest = { showLog = false },
+                    confirmButton = { TextButton({ showLog = false }) { Text("Tutup") } },
+                    title = { Text("Log debug") },
+                    text = { Box(Modifier.heightIn(max = 420.dp).verticalScroll(ls)) { Text(txt, fontSize = 10.sp, lineHeight = 13.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace) } }
+                )
+            }
+        }
         Section("Tentang", Blue, Icons.Default.Info) {
             Text("Gatra Search • Browser dengan pengunduh video, pemutar, Ad-Block, dan multi halaman.", style = MaterialTheme.typography.bodySmall, color = Muted)
         }
         Spacer(Modifier.height(16.dp))
+    }
+}
+
+// ---------- Ekstensi ----------
+private fun permLabel(p: String) = when (p) {
+    "<all_urls>" -> "Mengakses data Anda di semua situs web"
+    "webRequest", "webRequestBlocking" -> "Memantau dan memblokir permintaan jaringan"
+    "tabs" -> "Mengakses tab browser"
+    "storage" -> "Menyimpan data ekstensi"
+    "cookies" -> "Mengakses cookie"
+    "downloads" -> "Mengunduh file"
+    "history" -> "Mengakses riwayat penelusuran"
+    "bookmarks" -> "Mengakses bookmark"
+    "clipboardRead" -> "Membaca clipboard"
+    "clipboardWrite" -> "Menulis ke clipboard"
+    "notifications" -> "Menampilkan notifikasi"
+    "nativeMessaging" -> "Bertukar pesan dengan aplikasi lain"
+    "webNavigation" -> "Mengakses aktivitas navigasi"
+    "geolocation" -> "Mengakses lokasi Anda"
+    else -> if (p.contains("://") || p.startsWith("*")) "Mengakses data Anda untuk $p" else p
+}
+
+@Composable
+private fun PermDialog(a: GeckoHost.PermAsk) {
+    fun answer(ok: Boolean) { a.result.complete(WebExtension.PermissionPromptResponse(ok, false)); GeckoHost.permAsk = null }
+    val items = (a.perms + a.origins).distinct().map { permLabel(it) }.distinct()
+    AlertDialog(
+        onDismissRequest = { answer(false) },
+        title = { Text("Tambahkan ${a.name}?") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(if (items.isEmpty()) "Ekstensi ini tidak meminta izin khusus." else "Ekstensi ini meminta izin untuk:")
+                items.forEach { Text("• $it", style = MaterialTheme.typography.bodyMedium) }
+            }
+        },
+        confirmButton = { TextButton({ answer(true) }) { Text("Tambahkan") } },
+        dismissButton = { TextButton({ answer(false) }) { Text("Batal") } }
+    )
+}
+
+@Composable
+private fun ExtensionsSheet(act: Activity, onClose: () -> Unit) {
+    var list by remember { mutableStateOf<List<WebExtension>>(emptyList()) }
+    var link by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var del by remember { mutableStateOf<WebExtension?>(null) }
+    fun refresh() = GeckoHost.extList { list = it }
+    fun done(m: String) { act.runOnUiThread { busy = false; Toast.makeText(act, m, Toast.LENGTH_SHORT).show(); refresh() } }
+    LaunchedEffect(Unit) { refresh() }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        if (u != null) { busy = true; GeckoHost.extInstallFile(u, ::done) }
+    }
+    ModalBottomSheet(onClose, containerColor = Sf) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).navigationBarsPadding().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Ekstensi", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            if (list.isEmpty()) Text("Memuat…", color = Muted, style = MaterialTheme.typography.bodySmall)
+            list.forEach { e ->
+                val core = e.id == GeckoHost.BUILTIN_ID || e.isBuiltIn
+                val on = e.metaData?.enabled ?: true
+                Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = SfHi) {
+                    Row(Modifier.padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(if (e.id == GeckoHost.BUILTIN_ID) "Gatra Helper" else e.metaData?.name ?: e.id, fontWeight = FontWeight.Medium, maxLines = 1)
+                            Text(if (core) "Bawaan aplikasi • v${e.metaData?.version ?: ""}" else "v${e.metaData?.version ?: ""}", style = MaterialTheme.typography.bodySmall, color = Muted, maxLines = 1)
+                        }
+                        Switch(on || core, { GeckoHost.extSet(e, it) { refresh() } }, enabled = !core)
+                        IconButton({ del = e }, enabled = !core) { Icon(Icons.Default.Delete, "Hapus", tint = if (core) Muted.copy(alpha = 0.3f) else Muted) }
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            Text("Tambah ekstensi", fontWeight = FontWeight.Medium)
+            OutlinedTextField(link, { link = it }, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Tautan addons.mozilla.org atau .xpi") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go, keyboardType = KeyboardType.Uri),
+                keyboardActions = KeyboardActions(onGo = { if (link.isNotBlank() && !busy) { busy = true; GeckoHost.extInstallUrl(link, ::done); link = "" } }))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionBtn(if (busy) "Memproses…" else "Pasang dari tautan", Blue, Modifier.weight(1f), enabled = link.isNotBlank() && !busy) {
+                    busy = true; GeckoHost.extInstallUrl(link, ::done); link = ""
+                }
+                ActionBtn("Pilih file .xpi", Blue, Modifier.weight(1f), enabled = !busy) { pick.launch(arrayOf("*/*")) }
+            }
+            Text("Hanya ekstensi Firefox yang sudah ditandatangani AMO yang bisa dipasang. Ekstensi bawaan Gatra Helper tidak dapat dihapus.", style = MaterialTheme.typography.bodySmall, color = Muted)
+        }
+    }
+    del?.let { e ->
+        AlertDialog({ del = null }, title = { Text("Hapus ${e.metaData?.name ?: ""}?") }, text = { Text("Ekstensi akan dihapus dari aplikasi.") },
+            confirmButton = { TextButton({ del = null; GeckoHost.extRemove(e) { refresh() } }) { Text("Hapus") } },
+            dismissButton = { TextButton({ del = null }) { Text("Batal") } })
+    }
+}
+
+// ---------- Pengaturan awal (pemasangan pertama) ----------
+@Composable
+private fun Onboarding(act: Activity, engine: String, onEngine: (String) -> Unit, onPickFolder: () -> Unit, onDone: () -> Unit) {
+    var notif by remember { mutableStateOf(android.os.Build.VERSION.SDK_INT < 33 || androidx.core.content.ContextCompat.checkSelfPermission(act, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) }
+    val askNotif = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { notif = it }
+    androidx.compose.ui.window.Dialog({}, androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false, dismissOnClickOutside = false)) {
+        Surface(Modifier.fillMaxSize(), color = Bg) {
+            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text("Selamat datang di Gatra Search", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                Text("Atur beberapa hal sebelum mulai. Semua bisa diubah lagi di Pengaturan.", color = Muted)
+                Text("Izin", fontWeight = FontWeight.Medium, color = Blue)
+                Surface(shape = RoundedCornerShape(14.dp), color = SfHi) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) { Text("Notifikasi"); Text("Progres dan hasil unduhan video", style = MaterialTheme.typography.bodySmall, color = Muted) }
+                            if (notif) Text("Diizinkan", color = Blue) else TextButton({ askNotif.launch(android.Manifest.permission.POST_NOTIFICATIONS) }) { Text("Izinkan") }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) { Text("Internet"); Text("Untuk menjelajah dan mencari", style = MaterialTheme.typography.bodySmall, color = Muted) }
+                            Text("Otomatis", color = Blue)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) { Text("Folder video"); Text("Default Movies/MediaForge (opsional)", style = MaterialTheme.typography.bodySmall, color = Muted) }
+                            TextButton(onPickFolder) { Text("Pilih") }
+                        }
+                    }
+                }
+                Text("Mesin pencari", fontWeight = FontWeight.Medium, color = Blue)
+                listOf("google" to "Google", "bing" to "Bing", "ddg" to "DuckDuckGo", "gatra" to "Gatra (gabungan Bing + DuckDuckGo)").forEach { (k, n) ->
+                    Surface(Modifier.fillMaxWidth().clickable { onEngine(k) }, shape = RoundedCornerShape(14.dp), color = SfHi, border = if (engine == k) BorderStroke(1.5.dp, Blue) else null) {
+                        Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(engine == k, { onEngine(k) }); Text(n)
+                        }
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                ActionBtn("Mulai", Blue, Modifier.fillMaxWidth()) {
+                    if (!notif && android.os.Build.VERSION.SDK_INT >= 33) askNotif.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                    DebugLog.add("ONBOARD", "selesai mesin=$engine notif=$notif"); onDone()
+                }
+            }
+        }
     }
 }
 
@@ -920,13 +1093,13 @@ private fun RowScope.NavItem(sel: Boolean, c: Color, label: String, onClick: () 
 private fun ForgeNav(tab: Tab, active: Int, tabCount: Int, onTabs: () -> Unit, onTab: (Tab) -> Unit) {
     Column { HorizontalDivider(color = MaterialTheme.colorScheme.outline); NavigationBar(containerColor = Sf, tonalElevation = 0.dp) {
         NavItem(tab == Tab.BROWSER, Blue, "Browser", { onTab(Tab.BROWSER) }) { Icon(IcGlobe, null) }
-        NavItem(false, Blue, "Halaman", onTabs) {
-            Box(Modifier.size(24.dp).border(1.5.dp, Blue, RoundedCornerShape(6.dp)), contentAlignment = Alignment.Center) { Text("$tabCount", color = Blue, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
-        }
+        NavItem(tab == Tab.FILES, Blue, "File", { onTab(Tab.FILES) }) { Icon(IcFolder, null) }
         NavItem(tab == Tab.DOWNLOADS, Blue, "Unduhan", { onTab(Tab.DOWNLOADS) }) {
             BadgedBox(badge = { if (active > 0) Badge { Text("$active") } }) { Icon(IcDownload, null) }
         }
-        NavItem(tab == Tab.FILES, Blue, "File", { onTab(Tab.FILES) }) { Icon(IcFolder, null) }
+        NavItem(false, Blue, "Halaman", onTabs) {
+            Box(Modifier.size(24.dp).border(1.5.dp, Blue, RoundedCornerShape(6.dp)), contentAlignment = Alignment.Center) { Text("$tabCount", color = Blue, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+        }
         NavItem(tab == Tab.SETTINGS, Blue, "Pengaturan", { onTab(Tab.SETTINGS) }) { Icon(Icons.Default.Settings, null) }
     } }
 }
@@ -1059,6 +1232,8 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     var pageLoading by remember { mutableStateOf(false) }
     var showTools by remember { mutableStateOf(false) }
     var showTabs by remember { mutableStateOf(false) }
+    var showExt by remember { mutableStateOf(false) }
+    var onb by remember { mutableStateOf(!vm.prefs.bool("onb", false)) }
     var barsOn by remember { mutableStateOf(true) }
     var tick by remember { mutableIntStateOf(0) }
     var editing by remember { mutableStateOf(false) }
@@ -1127,7 +1302,7 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
         0
     }
 
-    fun addTab() { cur()?.let { snap(it) }; tabs += newTab(); idx = tabs.lastIndex; input = ""; vm.reset(); tab = Tab.BROWSER; barsOn = true; tick++; saveTabs() }
+    fun addTab() { DebugLog.add("TAB", "halaman baru"); cur()?.let { snap(it) }; tabs += newTab(); idx = tabs.lastIndex; input = ""; vm.reset(); tab = Tab.BROWSER; barsOn = true; tick++; saveTabs() }
     fun selectTab(i: Int) { idx = i; vm.reset(); input = tabs[i].url; tab = Tab.BROWSER; barsOn = true; tick++; ensureLoaded(); saveTabs() }
     fun closeTab(i: Int) {
         val t = tabs.removeAt(i)
@@ -1140,6 +1315,7 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
 
     LaunchedEffect(adOn, allow, httpsOnly, tpBlock, incog, vpnOn, proxy, pUser, pPass, engine, Doh.enabled, tabs.size) {
         forceHttps = httpsOnly; searchEngine = engine
+        DebugLog.add("SETEL", "adblock=$adOn https=$httpsOnly tp=$tpBlock incog=$incog vpn=$vpnOn doh=${Doh.enabled} mesin=$engine halaman=${tabs.size}")
         tabs.forEach {
             it.client.adBlock = adOn; it.client.allow = allow; it.client.httpsOnly = httpsOnly
             it.client.proxyUser = if (vpnOn) pUser else ""; it.client.proxyPass = pPass
@@ -1239,15 +1415,13 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
                         Row(Modifier.fillMaxWidth().background(Sf).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                             BarBtn({ if (c.web.canGoBack()) c.web.goBack() else c.home = true }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali", Modifier.size(22.dp), tint = BarIc) }
                             BarBtn({ c.home = true }) { Icon(Icons.Default.Home, "Beranda", Modifier.size(22.dp), tint = BarIc) }
-                            BarBtn({ addTab() }) { Icon(Icons.Default.Add, "Tambah halaman", Modifier.size(26.dp), tint = BarIc) }
+                            BarBtn({ addTab() }) { Icon(Icons.Default.Add, "Halaman baru", Modifier.size(26.dp), tint = BarIc) }
                             BarBtn({ cur()?.let { snap(it) }; showTabs = true }) {
                                 Surface(Modifier.size(24.dp), shape = RoundedCornerShape(6.dp), color = Color.Transparent, border = BorderStroke(1.5.dp, BarIc)) {
                                     Box(contentAlignment = Alignment.Center) { Text("${tabs.size}", color = BarIc, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
                                 }
                             }
-                            BarBtn({ adOn = !adOn }) {
-                                BadgedBox(badge = { if (adOn && vm.ads > 0) Badge { Text(if (vm.ads > 99) "99+" else "${vm.ads}") } }) { Icon(IcShield, "Ad-Block", Modifier.size(22.dp), tint = if (adOn) Blue else Muted) }
-                            }
+                            BarBtn({ showExt = true }) { Icon(IcPuzzle, "Ekstensi", Modifier.size(22.dp), tint = BarIc) }
                             BarBtn({ showTools = true }) { Icon(Icons.Default.MoreVert, "Menu", Modifier.size(22.dp), tint = BarIc) }
                         }
                     }
@@ -1273,6 +1447,9 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     }
 
     if (vm.sheet) ModalBottomSheet({ vm.closeSheet() }, containerColor = Sf) { PickerContent(vm) }
+    if (showExt) ExtensionsSheet(act) { showExt = false }
+    GeckoHost.permAsk?.let { PermDialog(it) }
+    if (onb) Onboarding(act, engine, { engine = it }, { treePicker.launch(null) }) { vm.prefs.setBool("onb", true); onb = false }
 
     if (showTools) ModalBottomSheet({ showTools = false }, containerColor = Sf) {
         val host = hostOf(input)

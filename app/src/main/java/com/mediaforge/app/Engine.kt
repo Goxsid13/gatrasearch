@@ -104,6 +104,7 @@ class DownloadEngine(private val ctx: Context, private val http: OkHttpClient) {
     ) {
         val dir = File(ctx.cacheDir, "dl/$id").apply { mkdirs() }
         var attempt = 0
+        DebugLog.add("UNDUH", "mulai: $name")
         while (true) {
             try {
                 once(s, o, name, dir, up, onSaved)
@@ -113,6 +114,7 @@ class DownloadEngine(private val ctx: Context, private val http: OkHttpClient) {
                 throw e
             } catch (e: Exception) {
                 attempt++
+                DebugLog.add("UNDUH", "error percobaan $attempt: ${e.javaClass.simpleName}: ${e.message} • $name")
                 if (attempt >= 3 || !retryable(e)) { onError(friendlyError(e)); up(TaskStatus.FAILED, 0f); return }
                 onError("Koneksi bermasalah, mencoba lagi ($attempt/3)…")
                 delay(2000L * attempt)
@@ -140,6 +142,7 @@ class DownloadEngine(private val ctx: Context, private val http: OkHttpClient) {
                 else -> throw IllegalStateException("Gagal menggabungkan video & audio (format tidak didukung).")
             }
         }
+        DebugLog.add("UNDUH", "selesai disimpan: $saved")
         onSaved(saved)
         up(TaskStatus.DONE, 1f)
     }

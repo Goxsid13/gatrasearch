@@ -37,18 +37,20 @@ object Gatra {
     class R(val url: String, val title: String, val snip: String, val img: String = "") {
         val domain: String get() = Uri.parse(url).host?.removePrefix("www.") ?: ""
         var score = 0.0
+        val src = linkedSetOf<String>()
     }
 
-    private class Db(c: Context) : SQLiteOpenHelper(c, "gatra.db", null, 1) {
-        override fun onCreate(d: SQLiteDatabase) { d.execSQL("CREATE VIRTUAL TABLE pages USING fts4(url, title, body)") }
-        override fun onUpgrade(d: SQLiteDatabase, o: Int, n: Int) {}
+    private class Db(c: Context) : SQLiteOpenHelper(c, "gatra.db", null, 2) {
+        private fun serp(d: SQLiteDatabase) = d.execSQL("CREATE TABLE IF NOT EXISTS serp(q TEXT, cat TEXT, pg INTEGER, rank INTEGER, url TEXT, title TEXT, snip TEXT, src TEXT, img TEXT, ts INTEGER)")
+        override fun onCreate(d: SQLiteDatabase) { d.execSQL("CREATE VIRTUAL TABLE pages USING fts4(url, title, body)"); serp(d) }
+        override fun onUpgrade(d: SQLiteDatabase, o: Int, n: Int) { serp(d) }
     }
     private fun db(c: Context) = db ?: Db(c.applicationContext).writableDatabase.also { db = it }
 
     // ---------- Database lokal ----------
     private fun local(c: Context, q: String): List<R> = try {
-        val m = Regex("[\\p{L}\\p{N}]+").findAll(q).map { it.value }.take(8).joinToString(" ") { "$it*" }
-        if (m.isEmpty()) emptyList() else db(c).rawQuery("SELECT url,title,body FROM pages WHERE pages MATCH ? LIMIT 20", arrayOf(m)).use { cur ->
+        val m = Regex("[\\p{L}\\p{N}]+").findAll(q).map { it.value }.take(8).joinToString(" OR ") { "$it*" }
+        if (m.isEmpty()) emptyList() else db(c).rawQuery("SELECT url,title,body FROM pages WHERE pages MATCH ? LIMIT 40", arrayOf(m)).use { cur ->
             buildList { while (cur.moveToNext()) add(R(cur.getString(0), cur.getString(1), cur.getString(2))) }
         }
     } catch (e: Exception) { emptyList() }
@@ -66,9 +68,37 @@ object Gatra {
         } finally { d.endTransaction() }
     } catch (_: Exception) {}
 
+    // ---------- Cache halaman hasil (q + kategori + nomor halaman) ----------
+    private const val TTL = 6 * 3600_000L
+    private fun serpGet(c: Context, q: String, cat: String, pg: Int): List<R>? = try {
+        db(c).rawQuery("SELECT url,title,snip,src,img,ts FROM serp WHERE q=? AND cat=? AND pg=? ORDER BY rank", arrayOf(q.lowercase(), cat, pg.toString())).use { cur ->
+            val l = buildList { while (cur.moveToNext()) { if (System.currentTimeMillis() - cur.getLong(5) > TTL) return@use null
+                add(R(cur.getString(0), cur.getString(1), cur.getString(2), cur.getString(4)).also { r -> cur.getString(3).split(",").filter { it.isNotBlank() }.forEach { r.src += it } }) } }
+            l.ifEmpty { null }
+        }
+    } catch (e: Exception) { null }
+
+    private fun serpPut(c: Context, q: String, cat: String, pg: Int, rs: List<R>) = try {
+        val d = db(c); d.beginTransaction()
+        try {
+            d.delete("serp", "q=? AND cat=? AND pg=?", arrayOf(q.lowercase(), cat, pg.toString()))
+            val now = System.currentTimeMillis()
+            rs.forEachIndexed { i, r -> d.insert("serp", null, ContentValues().apply {
+                put("q", q.lowercase()); put("cat", cat); put("pg", pg); put("rank", i); put("url", r.url); put("title", r.title)
+                put("snip", r.snip); put("src", r.src.joinToString(",")); put("img", r.img); put("ts", now) }) }
+            d.setTransactionSuccessful()
+        } finally { d.endTransaction() }
+    } catch (_: Exception) {}
+
     // ---------- Scraper ----------
-    private fun get(url: String): String? = try {
-        http.newCall(Request.Builder().url(url).header("User-Agent", UA).header("Accept-Language", "id-ID,id;q=0.9,en;q=0.8").build())
+    private fun get(url: String, ref: String? = null): String? = try {
+        http.newCall(Request.Builder().url(url).header("User-Agent", UA).apply { if (ref != null) header("Referer", ref) }.header("Accept-Language", "id-ID,id;q=0.9,en;q=0.8").build())
+            .execute().use { if (it.isSuccessful) it.body?.string() else { errs.add("${Uri.parse(url).host}: HTTP ${it.code}"); null } }
+    } catch (e: Exception) { errs.add("${Uri.parse(url).host}: ${e.javaClass.simpleName}"); null }
+
+    private fun post(url: String, form: Map<String, String>): String? = try {
+        val fb = okhttp3.FormBody.Builder().also { b -> form.forEach { (k, v) -> b.add(k, v) } }.build()
+        http.newCall(Request.Builder().url(url).post(fb).header("User-Agent", UA).header("Accept-Language", "id-ID,id;q=0.9,en;q=0.8").build())
             .execute().use { if (it.isSuccessful) it.body?.string() else { errs.add("${Uri.parse(url).host}: HTTP ${it.code}"); null } }
     } catch (e: Exception) { errs.add("${Uri.parse(url).host}: ${e.javaClass.simpleName}"); null }
 
@@ -99,9 +129,14 @@ object Gatra {
         }
     }
 
-    private fun ddg(q: String): List<R> {
-        val h = get("https://html.duckduckgo.com/html/?q=${Uri.encode(q)}&kl=id-id") ?: return emptyList()
-        return Jsoup.parse(h).select("div.result").mapNotNull { e ->
+    private val ddgNext = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+
+    private fun ddgParse(h: String, q: String, p: Int): List<R> {
+        val doc = Jsoup.parse(h)
+        val nf = doc.select("form").firstOrNull { f -> f.selectFirst("input[name=s]") != null && f.select("input[type=submit]").any { it.attr("value").contains("next", true) } }
+            ?: doc.select("form").lastOrNull { it.selectFirst("input[name=s]") != null && it.selectFirst("input[name=vqd]") != null }
+        if (nf != null) ddgNext["$q|${p + 1}"] = nf.select("input[type=hidden]").associate { it.attr("name") to it.attr("value") }
+        return doc.select("div.result").mapNotNull { e ->
             val a = e.selectFirst("a.result__a") ?: return@mapNotNull null
             var u = a.attr("href"); if (u.startsWith("//")) u = "https:$u"
             Uri.parse(u).getQueryParameter("uddg")?.let { u = it }
@@ -110,12 +145,41 @@ object Gatra {
         }
     }
 
+    /** DDG halaman ke-[page]: mengikuti formulir "Next" DDG (token disimpan per kata kunci) agar nomor halaman sama dengan Gatra. */
+    private fun ddg(q: String, page: Int = 1): List<R> {
+        var p = (page downTo 2).firstOrNull { ddgNext.containsKey("$q|$it") } ?: 1
+        var out: List<R> = emptyList()
+        while (p <= page) {
+            val h = if (p == 1) get("https://html.duckduckgo.com/html/?q=${Uri.encode(q)}&kl=id-id")
+                    else ddgNext["$q|$p"]?.let { post("https://html.duckduckgo.com/html/", it) }
+            if (h == null) { errs.add("duckduckgo.com: halaman $p gagal"); return emptyList() }
+            out = ddgParse(h, q, p)
+            if (out.isEmpty() && p == 1 && "anomaly" in h) errs.add("duckduckgo.com: meminta verifikasi")
+            p++
+        }
+        return out
+    }
+
     private fun images(q: String, page: Int): List<R> {
-        val h = get("https://www.bing.com/images/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=${(page - 1) * 30 + 1}&count=30") ?: return emptyList()
+        val h = get("https://www.bing.com/images/async?q=${Uri.encode(q)}&first=${(page - 1) * 35 + 1}&count=35&mmasync=1&setlang=id&cc=ID") ?: return emptyList()
         return Jsoup.parse(h).select("a.iusc").mapNotNull { a ->
             val m = try { JSONObject(a.attr("m")) } catch (e: Exception) { return@mapNotNull null }
-            val t = m.optString("turl"); if (t.isEmpty()) null else R(m.optString("purl").ifEmpty { m.optString("murl") }, m.optString("t"), "", t)
+            val t = m.optString("turl").ifEmpty { m.optString("murl") }; if (t.isEmpty()) null else R(m.optString("purl").ifEmpty { m.optString("murl") }, m.optString("t"), "", t)
         }
+    }
+
+    private fun ddgImages(q: String, page: Int): List<R> {
+        val e = Uri.encode(q)
+        val h = get("https://duckduckgo.com/?q=$e&iax=images&ia=images") ?: return emptyList()
+        val vqd = Regex("""vqd=["']?([\d-]+)""").find(h)?.groupValues?.get(1) ?: run { errs.add("duckduckgo.com: token gambar tidak ditemukan"); return emptyList() }
+        val j = get("https://duckduckgo.com/i.js?l=id-id&o=json&q=$e&vqd=$vqd&f=,,,,,&p=1&s=${(page - 1) * 100}", "https://duckduckgo.com/") ?: return emptyList()
+        return try {
+            val a = JSONObject(j).optJSONArray("results") ?: return emptyList()
+            (0 until a.length()).mapNotNull { a.optJSONObject(it) }.mapNotNull { o ->
+                val t = o.optString("thumbnail").ifEmpty { o.optString("image") }
+                if (t.isEmpty()) null else R(o.optString("url").ifEmpty { o.optString("image") }, o.optString("title"), "", t)
+            }
+        } catch (e: Exception) { errs.add("duckduckgo.com: gambar tidak dikenali"); emptyList() }
     }
 
     private fun news(q: String, page: Int): List<R> {
@@ -128,35 +192,71 @@ object Gatra {
 
     // ---------- Pencarian + ranking ----------
     private fun norm(u: String) = u.lowercase().substringAfter("://").removePrefix("www.").trimEnd('/')
-    private fun bonus(d: String) = when {
-        d.endsWith(".go.id") || d.endsWith(".ac.id") || d.endsWith(".edu") -> 0.01
-        d.endsWith("wikipedia.org") -> 0.008
-        else -> 0.0
+
+    /** Gabung tanpa peringkat sendiri: selang-seling per mesin (urutan asli terjaga), duplikat dibuang. */
+    private fun weave(lists: List<Pair<String, List<R>>>): List<R> {
+        val map = LinkedHashMap<String, R>()
+        for (i in 0 until (lists.maxOfOrNull { it.second.size } ?: 0)) for ((n, l) in lists) {
+            val r = l.getOrNull(i) ?: continue
+            if (r.title.isBlank() && r.img.isEmpty()) continue
+            map.getOrPut(norm(r.url)) { r }.src += n
+        }
+        return map.values.toList()
+    }
+
+    private fun simplify(q: String) = q.replace(Regex("""["'+]|(^|\s)-|\b\w+:\S+"""), " ").replace(Regex("\\s+"), " ").trim()
+
+    private fun both(a: () -> List<R>, b: () -> List<R>): List<Pair<String, List<R>>> {
+        val (x, y) = runBlocking(Dispatchers.IO) { listOf(async { a() }, async { b() }).awaitAll() }
+        return listOf("Bing" to x, "DuckDuckGo" to y)
     }
 
     private fun search(c: Context, q: String, cat: String, page: Int): List<R> {
         errs.clear(); notice = ""
         fun fin(r: List<R>): List<R> { notice = errs.distinct().joinToString("; "); return r }
-        if (cat == "img") return fin(images(q, page))
-        if (cat == "news") return fin(news(q, page))
-        val qq = if (cat == "edu") "$q (site:ac.id OR site:edu OR site:sch.id)" else q
-        val s = (page - 1) * 20
-        val live = runBlocking(Dispatchers.IO) {
-            listOf(async { bing(qq, s + 1) }, async { bing(qq, s + 11) }, async { if (page == 1) ddg(qq) else emptyList() },
-                async { mojeek(qq, s + 1) }, async { mojeek(qq, s + 11) }).awaitAll()
+        serpGet(c, q, cat, page)?.let { DebugLog.add("GATRA", "cache q=$q kat=$cat hal=$page hasil=${it.size}"); return fin(it) }
+        val sq = simplify(q).takeIf { it.isNotBlank() && it != q }
+        var how = "langsung"
+        var out: List<R>
+        if (cat == "img") {
+            out = weave(both({ images(q, page) }, { ddgImages(q, page) }))
+            if (out.isEmpty() && sq != null) { how = "kata disederhanakan"; out = weave(both({ images(sq, page) }, { ddgImages(sq, page) })) }
+        } else if (cat == "news") {
+            out = weave(listOf("Bing" to news(q, page)))
+            if (out.isEmpty()) { how = "berita kosong, pakai web"; out = weave(both({ bing(q, (page - 1) * 10 + 1) }, { ddg(q, page) })) }
+        } else {
+            // Halaman Gatra N = halaman N di Bing dan DuckDuckGo.
+            fun web(x: String) = weave(both({ bing(x, (page - 1) * 10 + 1) }, { ddg(x, page) }))
+            out = web(if (cat == "edu") "$q (site:ac.id OR site:edu OR site:sch.id)" else q)
+            if (out.isEmpty() && cat == "edu") { how = "filter edukasi dilepas"; out = web(q) }
+            if (out.isEmpty() && sq != null) { how = "kata disederhanakan"; out = web(sq) }
+            if (out.isEmpty()) { how = "Mojeek"; out = weave(listOf("Mojeek" to mojeek(q, (page - 1) * 10 + 1))) }
+            if (out.isEmpty()) { how = "indeks lokal"; out = weave(listOf("Lokal" to local(c, q))) }
         }
-        val lc = if (cat == "edu" || page > 1) emptyList() else local(c, q)
-        val map = LinkedHashMap<String, R>()
-        fun add(list: List<R>, w: Double, off: Int = 0) = list.forEachIndexed { i, r ->
-            val x = map.getOrPut(norm(r.url)) { r }
-            x.score += w / (60 + i + off)
-        }
-        add(lc, 1.2); add(live[0], 1.0); add(live[1], 1.0, 10); add(live[2], 1.0); add(live[3], 0.9); add(live[4], 0.9, 10)
-        map.values.forEach { it.score += bonus(it.domain) }
-        val out = map.values.sortedByDescending { it.score }
-        val fresh = live.flatten().distinctBy { it.url }.filter { it.title.isNotBlank() }
-        if (fresh.isNotEmpty()) Thread { save(c, fresh) }.start()
+        DebugLog.add("GATRA", "q=$q kat=$cat hal=$page hasil=${out.size} cara=$how${if (errs.isNotEmpty()) " galat=" + errs.distinct() else ""}")
+        if (out.isNotEmpty() && how != "indeks lokal") Thread { serpPut(c, q, cat, page, out); if (cat != "img") save(c, out) }.start()
+        if (how != "langsung" && out.isNotEmpty()) errs.add("hasil lewat cadangan: $how")
         return fin(out)
+    }
+
+    /** Uji semua bagian mesin cari (dipanggil dari Pengaturan > Debug). Jalankan di thread latar. */
+    fun diag(c: Context): String {
+        errs.clear()
+        val sb = StringBuilder()
+        fun t(n: String, f: () -> String) { val t0 = System.currentTimeMillis(); val r = try { f() } catch (e: Exception) { "GAGAL ${e.javaClass.simpleName}" }
+            val l = "$n: $r (${System.currentTimeMillis() - t0} ms)"; sb.appendLine(l); DebugLog.add("UJI", l) }
+        t("Server Gatra") { GatraServer.base() }
+        t("Ekstensi Gatra Helper") { if (GeckoHost.ext != null) "OK" else "BELUM TERMUAT" }
+        t("Bing hal.1") { bing("gatra", 1).size.let { if (it > 0) "OK $it hasil" else "KOSONG" } }
+        t("Bing hal.2") { bing("gatra", 11).size.let { if (it > 0) "OK $it hasil" else "KOSONG" } }
+        t("DuckDuckGo hal.1") { ddg("gatra", 1).size.let { if (it > 0) "OK $it hasil" else "KOSONG" } }
+        t("DuckDuckGo hal.2") { ddg("gatra", 2).size.let { if (it > 0) "OK $it hasil" else "KOSONG" } }
+        t("Gambar Bing") { images("gatra", 1).size.let { if (it > 0) "OK $it gambar" else "KOSONG" } }
+        t("Gambar DuckDuckGo") { ddgImages("gatra", 1).size.let { if (it > 0) "OK $it gambar" else "KOSONG" } }
+        t("Database") { db(c).rawQuery("SELECT (SELECT count(*) FROM pages),(SELECT count(*) FROM serp)", null).use { it.moveToFirst(); "OK ${it.getInt(0)} halaman terindeks, ${it.getInt(1)} baris cache" } }
+        t("DNS aman") { if (Doh.enabled) "aktif" else "nonaktif" }
+        if (errs.isNotEmpty()) sb.appendLine("Catatan: ${errs.distinct().joinToString("; ")}")
+        return sb.toString().trim()
     }
 
     // ---------- HTML ----------
@@ -171,9 +271,9 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
 .s{display:flex;align-items:center;gap:10px}.s img{width:30px;height:30px;border-radius:50%;background:#fff;flex-shrink:0}.s b{display:block;font-weight:400;font-size:13px}.s span{font-size:11px;color:#94a3b8;word-break:break-all}
 .c>a{display:block;font-size:16px;color:#60a5fa;text-decoration:none;margin:8px 0 4px;line-height:1.3}.c p{margin:0;font-size:12.5px;color:#94a3b8;line-height:1.5}
 .m{display:block;width:calc(100% - 24px);margin:12px;background:#131c33;color:#f8fafc;border:0;border-radius:24px;padding:12px;font-size:13px}
-.g{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:0 12px}.g img{width:100%;height:120px;object-fit:cover;border-radius:8px}
+.g{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:0 8px}.g img{width:100%;height:110px;object-fit:cover;border-radius:8px}
 .pg{display:flex;justify-content:center;flex-wrap:wrap;gap:8px;padding:12px 12px 4px}.pn{min-width:38px;text-align:center;background:#131c33;color:#94a3b8;border-radius:19px;padding:9px 0;font-size:14px;text-decoration:none}.pn.on{background:#0284c7;color:#fff}
-.f{margin-top:16px;padding:16px 12px;background:#02040a;text-align:center;font-size:12px;color:#94a3b8}.f a{color:#94a3b8;text-decoration:none;margin:0 8px;line-height:2}"""
+.tg{display:inline-block;margin-top:6px;font-size:10px;color:#38bdf8;background:#0b2540;border-radius:8px;padding:1px 7px}.f{margin-top:16px;padding:16px 12px;background:#02040a;text-align:center;font-size:12px;color:#94a3b8}.f a{color:#94a3b8;text-decoration:none;margin:0 8px;line-height:2}"""
 
     private val cats = listOf("all" to "Semua", "img" to "Gambar", "web" to "Web", "news" to "Berita", "edu" to "Edukasi")
 
@@ -185,7 +285,11 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
             sb.append("<div class=tb>")
             cats.forEach { (k, v) -> sb.append("<a class='t${if (k == cat) " on" else ""}' href='/search?q=${Uri.encode(q)}&cat=$k'>$v</a>") }
             sb.append("</div>")
-            if (rs.isEmpty()) sb.append("<div class=n>Tidak ada hasil.${if (note.isNotBlank()) " Penyebab: ${note.h()}." else " Periksa koneksi internet."}</div>")
+            if (rs.isEmpty()) {
+                sb.append("<div class=n>Tidak ada hasil.${if (note.isNotBlank()) " Penyebab: ${note.h()}." else " Periksa koneksi internet."}</div><div class=tb>")
+                val e = Uri.encode(q)
+                sb.append("<a class=t href='https://www.bing.com/search?q=$e'>Cari di Bing</a><a class=t href='https://duckduckgo.com/?q=$e'>Cari di DuckDuckGo</a><a class=t href='https://www.google.com/search?q=$e'>Cari di Google</a></div>")
+            }
             else {
                 sb.append("<div class=n>Halaman $p untuk \"${q.h()}\"</div>")
                 if (note.isNotBlank() && rs.size < 8) sb.append("<div class=n>Catatan: ${note.h()}</div>")
@@ -194,7 +298,7 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
                 sb.append("<div class=g>"); rs.forEach { sb.append("<a href=\"${it.url.h()}\"><img loading=lazy src=\"${it.img.h()}\" alt=\"${it.title.h()}\"></a>") }; sb.append("</div>")
             } else rs.forEach { r ->
                 sb.append("<div class=c><div class=s><img src='https://www.google.com/s2/favicons?domain=${r.domain}&sz=64' alt=''><div><b>${r.domain.h()}</b><span>${r.url.h()}</span></div></div>")
-                sb.append("<a href=\"${r.url.h()}\">${r.title.h()}</a>${if (r.snip.isNotBlank()) "<p>${r.snip.h()}</p>" else ""}</div>")
+                sb.append("<a href=\"${r.url.h()}\">${r.title.h()}</a>${if (r.snip.isNotBlank()) "<p>${r.snip.h()}</p>" else ""}${if (r.src.isNotEmpty()) "<span class=tg>${r.src.joinToString(" · ").h()}</span>" else ""}</div>")
             }
             if (rs.isNotEmpty() || p > 1) {
                 val st = maxOf(1, p - 2)
@@ -212,7 +316,7 @@ input[type=text]{width:100%;background:#090d16;color:#f8fafc;border:1.5px solid 
 
     private fun info(p: String?): String {
         val t = when (p) {
-            "help" -> "Gatra mencari lewat Bing dan DuckDuckGo, lalu menyimpan indeks lokal di perangkatmu agar hasil berikutnya lebih relevan."
+            "help" -> "Gatra menampilkan hasil Bing dan DuckDuckGo dengan nomor halaman yang sama, menggabungkannya tanpa duplikat, dan menyimpannya di perangkatmu."
             "feedback" -> "Kirim masukan: isi alamat email atau tautan form kamu di Gatra.kt."
             "privacy" -> "Gatra tidak punya server. Riwayat dan indeks hanya tersimpan di perangkatmu. Kata kunci dikirim ke Bing dan DuckDuckGo untuk mengambil hasil."
             else -> "Gatra disediakan apa adanya, tanpa jaminan. Hasil berasal dari pihak ketiga."
