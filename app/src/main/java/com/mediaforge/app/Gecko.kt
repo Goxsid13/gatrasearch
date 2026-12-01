@@ -30,12 +30,19 @@ object GeckoHost {
     var ext: WebExtension? = null
     val tabs = mutableListOf<GWeb>()
     @Volatile var proxyRule = "" // "host:port" atau kosong
+    @Volatile var adOn = true // status Ad-Block untuk ekstensi (pemblokir permintaan)
+    @Volatile var allowHosts: Set<String> = emptySet()
 
     private val bg = object : WebExtension.MessageDelegate {
         override fun onMessage(nativeApp: String, message: Any, sender: WebExtension.MessageSender): GeckoResult<Any>? {
             val m = message as? JSONObject ?: return null
             when (m.optString("k")) {
-                "cfg" -> return GeckoResult.fromValue<Any>(JSONObject().put("p", proxyRule))
+                "cfg" -> return GeckoResult.fromValue<Any>(JSONObject().put("p", proxyRule).put("ab", adOn).put("al", org.json.JSONArray(allowHosts.toList())))
+                "b" -> {
+                    val sh = view?.session
+                    val tb = tabs.firstOrNull { it.session === sh }
+                    repeat(m.optInt("n", 1).coerceIn(1, 100)) { tb?.adBlocked() }
+                }
                 "s" -> {
                     val top = m.optString("top")
                     val shown = view?.session
@@ -87,9 +94,9 @@ class GWeb(
 ) {
     val session = GeckoSession()
     @Volatile var adBlock = true
-        set(v) { field = v; applyTp() }
+        set(v) { field = v; GeckoHost.adOn = v; applyTp() }
     @Volatile var allow: Set<String> = emptySet()
-        set(v) { field = v; applyTp() }
+        set(v) { field = v; GeckoHost.allowHosts = v; applyTp() }
     @Volatile var httpsOnly = false
     @Volatile var proxyUser = ""
     @Volatile var proxyPass = ""
@@ -116,6 +123,7 @@ class GWeb(
     private fun isLocal(u: String) = u.startsWith("http://127.0.0.1") || u.startsWith("http://localhost")
     private fun deny(): GeckoResult<AllowOrDeny> = GeckoResult.fromValue(AllowOrDeny.DENY)
 
+    fun adBlocked() { onAd() }
     fun canGoBack() = canBack
     fun loadUrl(u: String) { session.load(GeckoSession.Loader().uri(u)) }
     fun reload() { session.reload() }

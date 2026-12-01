@@ -1063,6 +1063,7 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     var tick by remember { mutableIntStateOf(0) }
     var editing by remember { mutableStateOf(false) }
     var fs by remember { mutableStateOf(false) }
+    var offer by remember { mutableStateOf(false) } // popup "Unduh video" sementara (menggantikan tombol melayang)
     val tabs = remember { mutableStateListOf<WTab>() }
     var idx by remember { mutableIntStateOf((vm.prefs.str("tabidx").toIntOrNull() ?: 0).coerceIn(0, (vm.prefs.list("tabs").size - 1).coerceIn(0, 7))) }
     fun cur() = tabs.getOrNull(idx)
@@ -1174,6 +1175,9 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
         }
     }
     val videos = vm.visible()
+    LaunchedEffect(videos.firstOrNull()?.url) {
+        if (videos.isNotEmpty()) { offer = true; delay(6000); offer = false } else offer = false
+    }
     val activeCount = vm.tasks.count { it.status == TaskStatus.DOWNLOADING || it.status == TaskStatus.MERGING || it.status == TaskStatus.QUEUED }
     val onTab: (Tab) -> Unit = { t -> if (t == Tab.BROWSER && tab == Tab.BROWSER) { cur()?.let { if (it.home && it.url.startsWith("http")) it.home = false } } else tab = t; if (t == Tab.BROWSER) { barsOn = true; tick++ } }
 
@@ -1247,10 +1251,18 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
                             BarBtn({ showTools = true }) { Icon(Icons.Default.MoreVert, "Menu", Modifier.size(22.dp), tint = BarIc) }
                         }
                     }
-                    if (videos.isNotEmpty()) FloatingActionButton(
-                        onClick = vm::openSheet, shape = CircleShape, containerColor = Blue, contentColor = Color.White,
-                        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = if (barsOn) 64.dp else 24.dp).size(52.dp)
-                    ) { BadgedBox(badge = { if (videos.size > 1) Badge { Text("${videos.size}") } }) { Icon(IcDownload, "Unduh") } }
+                    androidx.compose.animation.AnimatedVisibility(offer && videos.isNotEmpty() && !showTabs, Modifier.align(Alignment.TopCenter), enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
+                        Surface(
+                            Modifier.statusBarsPadding().padding(top = if (barsOn && !fs) 54.dp else 8.dp).clickable { offer = false; vm.openSheet() },
+                            shape = RoundedCornerShape(24.dp), color = Sf, shadowElevation = 6.dp, border = BorderStroke(1.dp, Blue)
+                        ) {
+                            Row(Modifier.padding(start = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(IcDownload, null, Modifier.size(18.dp), tint = Blue)
+                                Text(if (videos.size > 1) "  Unduh video (${videos.size})" else "  Unduh video ini", color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                IconButton({ offer = false }, Modifier.size(36.dp)) { Icon(Icons.Default.Close, "Tutup", Modifier.size(16.dp), tint = Muted) }
+                            }
+                        }
+                    }
                 }
             }
             if (!onPage) ForgeNav(tab, activeCount, tabs.size, { cur()?.let { snap(it) }; showTabs = true }, onTab)
@@ -1267,6 +1279,7 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).navigationBarsPadding().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Alat halaman", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             if (host.isNotEmpty()) Text(host, style = MaterialTheme.typography.bodySmall, color = Muted)
+            if (videos.isNotEmpty()) ActionBtn("Unduh video (${videos.size})", Blue, Modifier.fillMaxWidth()) { showTools = false; vm.openSheet() }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ActionBtn("Riwayat", Blue, Modifier.weight(1f)) { tab = Tab.HISTORY; showTools = false }
                 ActionBtn("Unduhan", Blue, Modifier.weight(1f)) { tab = Tab.DOWNLOADS; showTools = false }

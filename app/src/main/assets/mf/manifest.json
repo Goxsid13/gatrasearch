@@ -1,9 +1,12 @@
 {
   "manifest_version": 2,
   "name": "Gatra Helper",
-  "version": "1.0",
+  "version": "1.1",
   "browser_specific_settings": { "gecko": { "id": "mf@gatra.search" } },
-  "background": { "scripts": ["background.js"] },
-  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"], "all_frames": true, "run_at": "document_idle" }],
-  "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons", "webRequest", "cookies", "proxy", "<all_urls>"]
+  "background": { "scripts": ["ads.js", "background.js"] },
+  "content_scripts": [
+    { "matches": ["<all_urls>"], "js": ["cosmetic.js"], "all_frames": true, "run_at": "document_start" },
+    { "matches": ["<all_urls>"], "js": ["content.js"], "all_frames": true, "run_at": "document_idle" }
+  ],
+  "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons", "webRequest", "webRequestBlocking", "cookies", "proxy", "<all_urls>"]
 }

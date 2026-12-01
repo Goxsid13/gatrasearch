@@ -14,9 +14,32 @@ browser.webRequest.onHeadersReceived.addListener((d) => {
   } catch (e) {}
 }, { urls: ["<all_urls>"] }, ["responseHeaders"]);
 
-let cfg = "";
-const poll = () => send({ k: "cfg" }).then((r) => { cfg = (r && r.p) || ""; }, () => {});
+let cfg = "", ab = true, al = [];
+const poll = () => send({ k: "cfg" }).then((r) => { cfg = (r && r.p) || ""; ab = !r || r.ab !== false; al = (r && r.al) || []; }, () => {});
 poll(); setInterval(poll, 3000);
+
+// ---- Pemblokir iklan ----
+const hostOf = (u) => { try { return new URL(u).hostname.toLowerCase().replace(/^www\./, ""); } catch (e) { return ""; } };
+const inSet = (h, set) => { while (h) { if (set.has(h)) return true; const i = h.indexOf("."); if (i < 0) return false; h = h.slice(i + 1); } return false; };
+const allowed = (top) => { const t = (top || "").toLowerCase().replace(/^www\./, ""); return !!t && al.some((a) => String(a).toLowerCase().replace(/^www\./, "") === t); };
+let hit = 0;
+setInterval(() => { if (hit > 0) { const n = hit; hit = 0; send({ k: "b", n: n }).catch(() => {}); } }, 1500);
+
+browser.webRequest.onBeforeRequest.addListener((d) => {
+  try {
+    if (!ab || d.type === "main_frame") return;
+    const fa = d.frameAncestors || [];
+    const top = hostOf(fa.length ? fa[fa.length - 1].url : (d.documentUrl || d.originUrl || ""));
+    if (allowed(top)) return;
+    const h = hostOf(d.url);
+    if (h === "127.0.0.1" || h === "localhost") return;
+    if (inSet(h, AD_HOSTS) || AD_RX.some((r) => r.test(d.url))) { hit++; return { cancel: true }; }
+  } catch (e) {}
+}, { urls: ["<all_urls>"] }, ["blocking"]);
+
+browser.runtime.onMessage.addListener((m) => {
+  if (m && m.k === "cos") return Promise.resolve({ on: ab && !allowed(hostOf("https://" + (m.top || ""))), css: COSMETIC });
+});
 
 browser.proxy.onRequest.addListener((info) => {
   try {
