@@ -91,16 +91,74 @@ object Gatra {
     } catch (_: Exception) {}
 
     // ---------- Scraper ----------
+    private val lastHit = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** Jeda minimal (+ acak) antar-permintaan ke host yang sama agar tidak terlihat seperti bot. */
+    private fun pace(host: String) {
+        val gap = 700L + (Math.random() * 500).toLong()
+        val wait = synchronized(lastHit) {
+            val now = System.currentTimeMillis()
+            val at = maxOf(now, (lastHit[host] ?: 0L) + gap)
+            lastHit[host] = at
+            at - now
+        }
+        if (wait > 0) try { Thread.sleep(wait) } catch (_: InterruptedException) {}
+    }
+
+    private fun browserHeaders(b: Request.Builder, ref: String?): Request.Builder = b
+        .header("User-Agent", UA)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "id-ID,id;q=0.9,en;q=0.8")
+        .header("Upgrade-Insecure-Requests", "1")
+        .header("Sec-Fetch-Dest", "document").header("Sec-Fetch-Mode", "navigate").header("Sec-Fetch-User", "?1")
+        .header("Sec-Fetch-Site", if (ref == null) "none" else "same-origin")
+        .apply { if (ref != null) header("Referer", ref) }
+
     private fun get(url: String, ref: String? = null): String? = try {
-        http.newCall(Request.Builder().url(url).header("User-Agent", UA).apply { if (ref != null) header("Referer", ref) }.header("Accept-Language", "id-ID,id;q=0.9,en;q=0.8").build())
+        pace(Uri.parse(url).host.orEmpty())
+        http.newCall(browserHeaders(Request.Builder().url(url), ref).build())
             .execute().use { if (it.isSuccessful) it.body?.string() else { errs.add("${Uri.parse(url).host}: HTTP ${it.code}"); null } }
     } catch (e: Exception) { errs.add("${Uri.parse(url).host}: ${e.javaClass.simpleName}"); null }
 
-    private fun post(url: String, form: Map<String, String>): String? = try {
+    private fun post(url: String, form: Map<String, String>, ref: String = "https://html.duckduckgo.com/"): String? = try {
+        pace(Uri.parse(url).host.orEmpty())
         val fb = okhttp3.FormBody.Builder().also { b -> form.forEach { (k, v) -> b.add(k, v) } }.build()
-        http.newCall(Request.Builder().url(url).post(fb).header("User-Agent", UA).header("Accept-Language", "id-ID,id;q=0.9,en;q=0.8").build())
+        http.newCall(browserHeaders(Request.Builder().url(url).post(fb), ref).header("Origin", ref.trimEnd('/')).build())
             .execute().use { if (it.isSuccessful) it.body?.string() else { errs.add("${Uri.parse(url).host}: HTTP ${it.code}"); null } }
     } catch (e: Exception) { errs.add("${Uri.parse(url).host}: ${e.javaClass.simpleName}"); null }
+
+    @Volatile private var app: Context? = null
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** Ambil HTML lewat WebView tersembunyi (Chromium asli: TLS, header, dan JS sama dengan Chrome) agar Bing jarang menolak. */
+    @android.annotation.SuppressLint("SetJavaScriptEnabled")
+    private fun viaWebView(url: String): String? {
+        val c = app ?: return null
+        val box = java.util.concurrent.LinkedBlockingQueue<String>()
+        val ref = java.util.concurrent.atomic.AtomicReference<android.webkit.WebView?>()
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        main.post {
+            try {
+                val w = android.webkit.WebView(c)
+                ref.set(w)
+                w.settings.javaScriptEnabled = true
+                w.settings.domStorageEnabled = true
+                w.settings.userAgentString = android.webkit.WebSettings.getDefaultUserAgent(c).replace("; wv", "").replace("Version/4.0 ", "")
+                w.webViewClient = object : android.webkit.WebViewClient() {
+                    override fun onPageFinished(v: android.webkit.WebView, u: String?) {
+                        if (!done.compareAndSet(false, true)) return
+                        main.postDelayed({ v.evaluateJavascript("document.documentElement.outerHTML") { r -> box.offer(r ?: "null") } }, 400)
+                    }
+                }
+                w.loadUrl(url, mapOf("Accept-Language" to "id-ID,id;q=0.9,en;q=0.8"))
+            } catch (e: Exception) { box.offer("null") }
+        }
+        val raw = try { box.poll(15, TimeUnit.SECONDS) } catch (e: InterruptedException) { null }
+        main.post { try { ref.get()?.let { it.stopLoading(); it.destroy() } } catch (_: Exception) {} }
+        if (raw == null) { errs.add("bing.com: WebView habis waktu"); return null }
+        return (try { org.json.JSONTokener(raw).nextValue() } catch (e: Exception) { null }) as? String
+    }
+
+    private fun getBing(url: String): String? = viaWebView(url)?.takeIf { it.length > 2000 } ?: get(url)
 
     private fun unBing(h: String): String {
         if ("bing.com/ck" !in h) return h
@@ -110,13 +168,17 @@ object Gatra {
     }
 
     private fun bing(q: String, first: Int = 1): List<R> {
-        val h = get("https://www.bing.com/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=$first") ?: return emptyList()
+        val h = getBing("https://www.bing.com/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=$first") ?: return emptyList()
         val out = Jsoup.parse(h).select("li.b_algo, #b_results > li:has(h2 > a)").mapNotNull { e ->
             val a = e.selectFirst("h2 a") ?: return@mapNotNull null
             val u = unBing(a.attr("href")); if (!u.startsWith("http")) return@mapNotNull null
             R(u, a.text(), e.selectFirst(".b_caption p, p.b_lineclamp2, p.b_lineclamp3, p.b_lineclamp4, .b_algoSlug, .b_snippet")?.text() ?: "")
         }
-        if (out.isEmpty()) errs.add(if ("captcha" in h.lowercase()) "bing.com: meminta verifikasi" else "bing.com: hasil tidak dikenali")
+        if (out.isEmpty()) {
+            val d = Jsoup.parse(h)
+            DebugLog.add("GATRA", "bing kosong: judul=${d.title()} isi=${d.text().take(150)}")
+            errs.add(if ("captcha" in h.lowercase()) "bing.com: meminta verifikasi" else "bing.com: hasil tidak dikenali")
+        }
         return out
     }
 
@@ -157,7 +219,19 @@ object Gatra {
             if (out.isEmpty() && p == 1 && "anomaly" in h) errs.add("duckduckgo.com: meminta verifikasi")
             p++
         }
-        return out
+        return if (out.isEmpty() && page == 1) ddgLite(q) else out
+    }
+
+    /** Cadangan bila halaman html DDG kosong/diblokir: versi lite. */
+    private fun ddgLite(q: String): List<R> {
+        val h = post("https://lite.duckduckgo.com/lite/", mapOf("q" to q, "kl" to "id-id"), "https://lite.duckduckgo.com/") ?: return emptyList()
+        val doc = Jsoup.parse(h)
+        val sn = doc.select("td.result-snippet").map { it.text() }
+        return doc.select("a.result-link").mapIndexedNotNull { i, a ->
+            var u = a.attr("href"); if (u.startsWith("//")) u = "https:$u"
+            Uri.parse(u).getQueryParameter("uddg")?.let { u = it }
+            if (!u.startsWith("http") || "duckduckgo.com" in u) null else R(u, a.text(), sn.getOrNull(i) ?: "")
+        }
     }
 
     private fun images(q: String, page: Int): List<R> {
@@ -183,7 +257,7 @@ object Gatra {
     }
 
     private fun news(q: String, page: Int): List<R> {
-        val h = get("https://www.bing.com/news/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=${(page - 1) * 10 + 1}") ?: return emptyList()
+        val h = getBing("https://www.bing.com/news/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=${(page - 1) * 10 + 1}") ?: return emptyList()
         return Jsoup.parse(h).select("div.news-card, div.newsitem").mapNotNull { e ->
             val a = e.selectFirst("a.title") ?: return@mapNotNull null
             R(unBing(a.attr("href")), a.text(), e.selectFirst(".snippet")?.text() ?: "")
@@ -212,7 +286,7 @@ object Gatra {
     }
 
     private fun search(c: Context, q: String, cat: String, page: Int): List<R> {
-        errs.clear(); notice = ""
+        app = c.applicationContext; errs.clear(); notice = ""
         fun fin(r: List<R>): List<R> { notice = errs.distinct().joinToString("; "); return r }
         serpGet(c, q, cat, page)?.let { DebugLog.add("GATRA", "cache q=$q kat=$cat hal=$page hasil=${it.size}"); return fin(it) }
         val sq = simplify(q).takeIf { it.isNotBlank() && it != q }
@@ -241,7 +315,7 @@ object Gatra {
 
     /** Uji semua bagian mesin cari (dipanggil dari Pengaturan > Debug). Jalankan di thread latar. */
     fun diag(c: Context): String {
-        errs.clear()
+        app = c.applicationContext; errs.clear()
         val sb = StringBuilder()
         fun t(n: String, f: () -> String) { val t0 = System.currentTimeMillis(); val r = try { f() } catch (e: Exception) { "GAGAL ${e.javaClass.simpleName}" }
             val l = "$n: $r (${System.currentTimeMillis() - t0} ms)"; sb.appendLine(l); DebugLog.add("UJI", l) }
