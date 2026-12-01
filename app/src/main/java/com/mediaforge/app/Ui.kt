@@ -76,6 +76,7 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.widget.Toast
 import androidx.compose.ui.text.input.KeyboardType
+import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.WebExtension
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -895,6 +896,16 @@ private fun SettingsScreen(
                 ActionBtn("Hapus bookmark", Blue, Modifier.weight(1f), onClick = onClearBm)
             }
         }
+        Section("Sandi & Privasi", Blue, Icons.Default.Lock) {
+            var showPw by remember { mutableStateOf(false) }
+            var showPol by remember { mutableStateOf(false) }
+            val roleL = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
+            ActionBtn("Kelola sandi tersimpan", Blue) { showPw = true }
+            ActionBtn("Syarat & Kebijakan Privasi", Blue) { showPol = true }
+            ActionBtn("Jadikan browser default", Blue) { askDefaultBrowser(act) { roleL.launch(it) } }
+            if (showPw) PasswordsSheet(act) { showPw = false }
+            if (showPol) PolicyDialog { showPol = false }
+        }
         Section("Log Debug", Blue, Icons.Default.Info) {
             var showLog by remember { mutableStateOf(false) }
             val n = DebugLog.rev.let { DebugLog.count() }
@@ -976,6 +987,17 @@ private fun PermDialog(a: GeckoHost.PermAsk) {
     )
 }
 
+private fun fmtUsers(n: Long) = when { n >= 1_000_000 -> "${"%.1f".format(n / 1_000_000.0)} jt"; n >= 1000 -> "${n / 1000} rb"; else -> "$n" }
+
+@Composable
+private fun AmoIcon(url: String) {
+    var bmp by remember(url) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(url) { if (url.startsWith("http")) bmp = withContext(Dispatchers.IO) { ThumbCache.load(url, "") } }
+    Box(Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).background(Bg), contentAlignment = Alignment.Center) {
+        bmp?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) } ?: Icon(IcPuzzle, null, Modifier.size(22.dp), tint = Muted)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ExtensionsSheet(act: Activity, onClose: () -> Unit) {
@@ -983,24 +1005,47 @@ private fun ExtensionsSheet(act: Activity, onClose: () -> Unit) {
     var link by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var del by remember { mutableStateOf<WebExtension?>(null) }
+    var q by remember { mutableStateOf("") }
+    var shown by remember { mutableStateOf("") }
+    var found by remember { mutableStateOf<List<Amo.Item>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var err by remember { mutableStateOf("") }
+    var manual by remember { mutableStateOf(false) }
     fun refresh() = GeckoHost.extList { list = it }
     fun done(m: String) { act.runOnUiThread { busy = false; Toast.makeText(act, m, Toast.LENGTH_SHORT).show(); refresh() } }
-    LaunchedEffect(Unit) { refresh() }
+    fun find(text: String) {
+        loading = true; err = ""; shown = text.trim()
+        Thread {
+            val r = runCatching { Amo.search(text) }
+            act.runOnUiThread {
+                loading = false
+                r.onSuccess { found = it; if (it.isEmpty()) err = "Tidak ada ekstensi untuk \"$shown\"" }.onFailure { found = emptyList(); err = "Gagal memuat dari AMO: ${it.message}" }
+            }
+        }.start()
+    }
+    fun go() {
+        val t = q.trim()
+        if (t.contains("addons.mozilla.org") || t.substringBefore('?').endsWith(".xpi")) { busy = true; GeckoHost.extInstallUrl(t, ::done); q = "" } else find(t)
+    }
+    LaunchedEffect(Unit) { refresh(); find("") }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         if (u != null) { busy = true; GeckoHost.extInstallFile(u, ::done) }
     }
+    val have = list.map { it.id }.toSet()
     ModalBottomSheet(onClose, containerColor = Sf) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).navigationBarsPadding().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Ekstensi", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-            if (list.isEmpty()) Text("Memuat…", color = Muted, style = MaterialTheme.typography.bodySmall)
             list.forEach { e ->
                 val core = e.id == GeckoHost.BUILTIN_ID || e.isBuiltIn
                 val on = e.metaData?.enabled ?: true
-                Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = SfHi) {
+                val ac = GeckoHost.actions[e.id]
+                val ic = GeckoHost.icons[e.id]
+                Surface(onClick = { onClose(); GeckoHost.clickAction(e.id) }, enabled = ac != null && on, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = SfHi) {
                     Row(Modifier.padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (ic != null) Image(ic.asImageBitmap(), null, Modifier.padding(end = 10.dp).size(32.dp).clip(RoundedCornerShape(8.dp)))
                         Column(Modifier.weight(1f)) {
                             Text(if (e.id == GeckoHost.BUILTIN_ID) "Gatra Helper" else e.metaData?.name ?: e.id, fontWeight = FontWeight.Medium, maxLines = 1)
-                            Text(if (core) "Bawaan aplikasi • v${e.metaData?.version ?: ""}" else "v${e.metaData?.version ?: ""}", style = MaterialTheme.typography.bodySmall, color = Muted, maxLines = 1)
+                            Text((if (core) "Bawaan aplikasi • v${e.metaData?.version ?: ""}" else "v${e.metaData?.version ?: ""}") + (if (ac != null && on) " • ketuk untuk membuka" else ""), style = MaterialTheme.typography.bodySmall, color = Muted, maxLines = 1)
                         }
                         Switch(on || core, { GeckoHost.extSet(e, it) { refresh() } }, enabled = !core)
                         IconButton({ del = e }, enabled = !core) { Icon(Icons.Default.Delete, "Hapus", tint = if (core) Muted.copy(alpha = 0.3f) else Muted) }
@@ -1008,17 +1053,41 @@ private fun ExtensionsSheet(act: Activity, onClose: () -> Unit) {
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-            Text("Tambah ekstensi", fontWeight = FontWeight.Medium)
-            OutlinedTextField(link, { link = it }, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Tautan addons.mozilla.org atau .xpi") },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go, keyboardType = KeyboardType.Uri),
-                keyboardActions = KeyboardActions(onGo = { if (link.isNotBlank() && !busy) { busy = true; GeckoHost.extInstallUrl(link, ::done); link = "" } }))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ActionBtn(if (busy) "Memproses…" else "Pasang dari tautan", Blue, Modifier.weight(1f), enabled = link.isNotBlank() && !busy) {
-                    busy = true; GeckoHost.extInstallUrl(link, ::done); link = ""
+            OutlinedTextField(q, { q = it }, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Cari ekstensi, mis. uBlock, dark mode") },
+                leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) },
+                trailingIcon = { if (q.isNotEmpty()) IconButton({ q = ""; find("") }) { Icon(Icons.Default.Close, "Hapus", tint = Muted) } },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { go() }))
+            Text(if (shown.isBlank()) "Rekomendasi untuk Android" else "Hasil untuk \"$shown\"", fontWeight = FontWeight.Medium, color = Blue)
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (err.isNotEmpty()) Text(err, style = MaterialTheme.typography.bodySmall, color = Muted)
+            found.forEach { it0 ->
+                Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = SfHi) {
+                    Row(Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        AmoIcon(it0.icon)
+                        Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                            Text(it0.name, fontWeight = FontWeight.Medium, maxLines = 1)
+                            if (it0.summary.isNotBlank()) Text(it0.summary, style = MaterialTheme.typography.bodySmall, color = Muted, maxLines = 2)
+                            Text("${fmtUsers(it0.users)} pengguna" + if (it0.rating > 0) " • ★ ${"%.1f".format(it0.rating)}" else "", fontSize = 11.sp, color = Muted)
+                        }
+                        if (it0.guid in have) Text("Terpasang", fontSize = 12.sp, color = Muted, modifier = Modifier.padding(end = 10.dp))
+                        else TextButton({ busy = true; GeckoHost.extInstallUrl(it0.xpi, ::done) }, enabled = !busy) { Text("Tambah", color = Blue) }
+                    }
                 }
-                ActionBtn("Pilih file .xpi", Blue, Modifier.weight(1f), enabled = !busy) { pick.launch(arrayOf("*/*")) }
             }
-            Text("Hanya ekstensi Firefox yang sudah ditandatangani AMO yang bisa dipasang. Ekstensi bawaan Gatra Helper tidak dapat dihapus.", style = MaterialTheme.typography.bodySmall, color = Muted)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            TextButton({ manual = !manual }) { Text(if (manual) "Sembunyikan pemasangan manual" else "Pasang manual (tautan atau file .xpi)", color = Blue) }
+            if (manual) {
+                OutlinedTextField(link, { link = it }, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Tautan addons.mozilla.org atau .xpi") },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go, keyboardType = KeyboardType.Uri),
+                    keyboardActions = KeyboardActions(onGo = { if (link.isNotBlank() && !busy) { busy = true; GeckoHost.extInstallUrl(link, ::done); link = "" } }))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ActionBtn(if (busy) "Memproses…" else "Pasang dari tautan", Blue, Modifier.weight(1f), enabled = link.isNotBlank() && !busy) {
+                        busy = true; GeckoHost.extInstallUrl(link, ::done); link = ""
+                    }
+                    ActionBtn("Pilih file .xpi", Blue, Modifier.weight(1f), enabled = !busy) { pick.launch(arrayOf("*/*")) }
+                }
+            }
+            Text("Daftar dari addons.mozilla.org (AMO). Gatra Helper bawaan aplikasi tidak dapat dimatikan atau dihapus.", style = MaterialTheme.typography.bodySmall, color = Muted)
         }
     }
     del?.let { e ->
@@ -1028,11 +1097,165 @@ private fun ExtensionsSheet(act: Activity, onClose: () -> Unit) {
     }
 }
 
+@Composable
+private fun PopupDialog(s: GeckoSession) {
+    androidx.compose.ui.window.Dialog({ GeckoHost.closePopup() }, androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxWidth(0.94f).height(540.dp), shape = RoundedCornerShape(16.dp), color = Color.White) {
+            Column {
+                Row(Modifier.fillMaxWidth().background(Sf).padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(GeckoHost.popupName, Modifier.weight(1f), color = Color.White, fontWeight = FontWeight.Medium, maxLines = 1)
+                    IconButton({ GeckoHost.closePopup() }) { Icon(Icons.Default.Close, "Tutup", tint = Muted) }
+                }
+                AndroidView({ ctx -> GeckoView(ctx).also { it.setSession(s) } }, Modifier.fillMaxSize(), onRelease = { it.releaseSession() })
+            }
+        }
+    }
+}
+
+// ---------- Syarat, privasi, browser default, sandi ----------
+private const val POLICY = """Syarat Penggunaan
+• Gatra Search disediakan apa adanya, tanpa jaminan. Hasil pencarian, situs, dan ekstensi berasal dari pihak ketiga.
+• Anda bertanggung jawab atas konten yang diunduh dan wajib menghormati hak cipta serta aturan situs asal.
+• Ekstensi yang Anda pasang adalah tanggung jawab pengembangnya, bukan Gatra.
+
+Kebijakan Privasi
+• Gatra tidak punya server, akun, iklan, atau telemetri. Tidak ada data Anda yang dikirim ke pengembang Gatra.
+• Riwayat, bookmark, cache pencarian, dan indeks hanya tersimpan di perangkat Anda dan bisa dihapus di Pengaturan.
+• Kata kunci yang Anda cari dikirim ke mesin pencari yang dipakai (Google, Bing, DuckDuckGo) agar hasil bisa ditampilkan.
+• Sandi (jika Anda memilih menyimpannya) dienkripsi AES-256 dengan kunci Android Keystore di perangkat ini, dan tidak pernah dikirim ke mana pun. Melihat atau menyalin sandi meminta kunci layar Anda. Jika aplikasi dihapus, sandi ikut hilang.
+• Situs web dan ekstensi yang Anda buka punya kebijakan privasinya sendiri."""
+
+@Composable
+private fun PolicyDialog(onClose: () -> Unit) = AlertDialog(
+    onDismissRequest = onClose, confirmButton = { TextButton(onClose) { Text("Tutup") } }, title = { Text("Syarat & Privasi") },
+    text = { Column(Modifier.verticalScroll(rememberScrollState())) { Text(POLICY, fontSize = 13.sp, lineHeight = 19.sp) } })
+
+private fun askDefaultBrowser(act: Activity, launch: (Intent) -> Unit) {
+    runCatching {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            val rm = act.getSystemService(android.app.role.RoleManager::class.java)
+            if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_BROWSER)) {
+                if (rm.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER)) { Toast.makeText(act, "Gatra sudah menjadi browser default", Toast.LENGTH_SHORT).show(); return }
+                launch(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_BROWSER)); return
+            }
+        }
+        launch(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+    }
+}
+
+@Composable
+private fun SaveLoginDialog(a: GeckoHost.SaveAsk) {
+    AlertDialog(
+        onDismissRequest = a.no,
+        title = { Text(if (a.update) "Perbarui sandi?" else "Simpan sandi?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(Uri.parse(a.origin).host ?: a.origin, fontWeight = FontWeight.Medium)
+                Text(if (a.user.isBlank()) "Tanpa nama pengguna" else a.user, color = Muted)
+                TextButton(a.never) { Text("Jangan pernah untuk situs ini", color = Muted) }
+            }
+        },
+        confirmButton = { TextButton(a.ok) { Text(if (a.update) "Perbarui" else "Simpan") } },
+        dismissButton = { TextButton(a.no) { Text("Jangan sekarang") } })
+}
+
+@Composable
+private fun SelectLoginDialog(a: GeckoHost.SelectAsk) {
+    AlertDialog(
+        onDismissRequest = a.cancel, title = { Text("Isi otomatis sandi") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) { a.users.forEachIndexed { i, u -> TextButton({ a.pick(i) }, Modifier.fillMaxWidth()) { Text(u, Modifier.fillMaxWidth()) } } } },
+        confirmButton = {}, dismissButton = { TextButton(a.cancel) { Text("Batal") } })
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PasswordsSheet(act: Activity, onClose: () -> Unit) {
+    var ok by remember { mutableStateOf(false) }
+    val km = remember { act.getSystemService(android.app.KeyguardManager::class.java) }
+    val auth = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r -> if (r.resultCode == Activity.RESULT_OK) ok = true else onClose() }
+    LaunchedEffect(Unit) {
+        @Suppress("DEPRECATION")
+        val i = if (km != null && km.isDeviceSecure) km.createConfirmDeviceCredentialIntent("Sandi tersimpan", "Verifikasi untuk melihat sandi") else null
+        if (i != null) auth.launch(i) else ok = true
+    }
+    if (!ok) return
+    var items by remember { mutableStateOf(Vault.all()) }
+    var shown by remember { mutableStateOf(setOf<String>()) }
+    var enabled by remember { mutableStateOf(Vault.enabled) }
+    var edit by remember { mutableStateOf<Vault.Login?>(null) }
+    var adding by remember { mutableStateOf(false) }
+    var confirmClear by remember { mutableStateOf(false) }
+    fun reload() { items = Vault.all() }
+    val clip = { l: String, v: String -> (act.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(l, v)); Toast.makeText(act, "Disalin", Toast.LENGTH_SHORT).show() }
+    val imp = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        if (u != null) {
+            val n = runCatching { Vault.importCsv(act.contentResolver.openInputStream(u)!!.bufferedReader().readText()) }.getOrDefault(0)
+            Toast.makeText(act, "$n sandi diimpor", Toast.LENGTH_SHORT).show(); reload()
+        }
+    }
+    ModalBottomSheet(onClose, containerColor = Sf) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).navigationBarsPadding().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Sandi tersimpan", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            SwitchRow("Tawarkan menyimpan sandi", "Terenkripsi, hanya di perangkat ini", enabled, Blue) { enabled = it; Vault.enabled = it }
+            if (items.isEmpty()) Text("Belum ada sandi tersimpan.", color = Muted, style = MaterialTheme.typography.bodySmall)
+            items.forEach { l ->
+                Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = SfHi) {
+                    Column(Modifier.padding(start = 14.dp, top = 8.dp, bottom = 4.dp, end = 6.dp)) {
+                        Text(l.host, fontWeight = FontWeight.Medium, maxLines = 1)
+                        Text(l.user.ifBlank { "(tanpa nama pengguna)" }, style = MaterialTheme.typography.bodySmall, color = Muted, maxLines = 1)
+                        Text(if (l.id in shown) l.pass else "••••••••", style = MaterialTheme.typography.bodySmall, color = Muted, maxLines = 1)
+                        Row {
+                            TextButton({ shown = if (l.id in shown) shown - l.id else shown + l.id }) { Text(if (l.id in shown) "Sembunyi" else "Lihat", color = Blue) }
+                            TextButton({ clip("sandi", l.pass) }) { Text("Salin", color = Blue) }
+                            TextButton({ edit = l }) { Text("Ubah", color = Blue) }
+                            TextButton({ Vault.delete(l.id); reload() }) { Text("Hapus", color = Blue) }
+                        }
+                    }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionBtn("Tambah", Blue, Modifier.weight(1f)) { adding = true }
+                ActionBtn("Impor CSV", Blue, Modifier.weight(1f)) { imp.launch(arrayOf("*/*")) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionBtn("Ekspor CSV", Blue, Modifier.weight(1f), enabled = items.isNotEmpty()) {
+                    runCatching { act.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, Vault.csv()), "Ekspor sandi")) }
+                }
+                ActionBtn("Hapus semua", Blue, Modifier.weight(1f), enabled = items.isNotEmpty()) { confirmClear = true }
+            }
+            Text("Ekspor menghasilkan teks sandi tanpa enkripsi. Simpan dan hapus dengan hati-hati.", style = MaterialTheme.typography.bodySmall, color = Muted)
+        }
+    }
+    if (adding || edit != null) {
+        val cur = edit
+        var o by remember(cur, adding) { mutableStateOf(cur?.origin ?: "https://") }
+        var u by remember(cur, adding) { mutableStateOf(cur?.user ?: "") }
+        var p by remember(cur, adding) { mutableStateOf(cur?.pass ?: "") }
+        val close = { adding = false; edit = null }
+        AlertDialog(onDismissRequest = close, title = { Text(if (cur == null) "Tambah sandi" else "Ubah sandi") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(o, { o = it.trim() }, singleLine = true, label = { Text("Situs (https://…)") })
+                    OutlinedTextField(u, { u = it }, singleLine = true, label = { Text("Nama pengguna") })
+                    OutlinedTextField(p, { p = it }, singleLine = true, label = { Text("Sandi") })
+                }
+            },
+            confirmButton = { TextButton({ if (o.startsWith("http") && p.isNotEmpty()) { Vault.edit(cur?.id ?: "", o, u, p); reload(); close() } }) { Text("Simpan") } },
+            dismissButton = { TextButton(close) { Text("Batal") } })
+    }
+    if (confirmClear) AlertDialog({ confirmClear = false }, title = { Text("Hapus semua sandi?") }, text = { Text("Tindakan ini tidak bisa dibatalkan.") },
+        confirmButton = { TextButton({ Vault.clear(); reload(); confirmClear = false }) { Text("Hapus") } }, dismissButton = { TextButton({ confirmClear = false }) { Text("Batal") } })
+}
+
 // ---------- Pengaturan awal (pemasangan pertama) ----------
 @Composable
 private fun Onboarding(act: Activity, engine: String, onEngine: (String) -> Unit, onPickFolder: () -> Unit, onDone: () -> Unit) {
     var notif by remember { mutableStateOf(android.os.Build.VERSION.SDK_INT < 33 || androidx.core.content.ContextCompat.checkSelfPermission(act, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) }
     val askNotif = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { notif = it }
+    val roleL = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
+    var agree by remember { mutableStateOf(false) }
+    var showPolicy by remember { mutableStateOf(false) }
+    if (showPolicy) PolicyDialog { showPolicy = false }
     androidx.compose.ui.window.Dialog({}, androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false, dismissOnClickOutside = false)) {
         Surface(Modifier.fillMaxSize(), color = Bg) {
             Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -1055,6 +1278,12 @@ private fun Onboarding(act: Activity, engine: String, onEngine: (String) -> Unit
                         }
                     }
                 }
+                Surface(shape = RoundedCornerShape(14.dp), color = SfHi) {
+                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) { Text("Browser default"); Text("Buka tautan dari aplikasi lain di Gatra", style = MaterialTheme.typography.bodySmall, color = Muted) }
+                        TextButton({ askDefaultBrowser(act) { roleL.launch(it) } }) { Text("Jadikan") }
+                    }
+                }
                 Text("Mesin pencari", fontWeight = FontWeight.Medium, color = Blue)
                 listOf("google" to "Google", "bing" to "Bing", "ddg" to "DuckDuckGo", "gatra" to "Gatra (gabungan Bing + DuckDuckGo)").forEach { (k, n) ->
                     Surface(Modifier.fillMaxWidth().clickable { onEngine(k) }, shape = RoundedCornerShape(14.dp), color = SfHi, border = if (engine == k) BorderStroke(1.5.dp, Blue) else null) {
@@ -1064,7 +1293,12 @@ private fun Onboarding(act: Activity, engine: String, onEngine: (String) -> Unit
                     }
                 }
                 Spacer(Modifier.weight(1f))
-                ActionBtn("Mulai", Blue, Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(agree, { agree = it })
+                    Text("Saya menyetujui ", fontSize = 13.sp)
+                    Text("Syarat & Kebijakan Privasi", fontSize = 13.sp, color = Blue, modifier = Modifier.clickable { showPolicy = true })
+                }
+                ActionBtn("Mulai", Blue, Modifier.fillMaxWidth(), enabled = agree) {
                     if (!notif && android.os.Build.VERSION.SDK_INT >= 33) askNotif.launch(android.Manifest.permission.POST_NOTIFICATIONS)
                     DebugLog.add("ONBOARD", "selesai mesin=$engine notif=$notif"); onDone()
                 }
@@ -1313,6 +1547,7 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
         idx = idx.coerceIn(0, tabs.lastIndex); vm.reset(); input = cur()?.url ?: ""; ensureLoaded(); saveTabs()
     }
     fun go(u: String) { cur()?.let { it.web.loadUrl(u); it.home = false }; tab = Tab.BROWSER }
+    LaunchedEffect(Incoming.url) { Incoming.url?.let { u -> Incoming.url = null; DebugLog.add("BUKA", u); addTab(); go(u) } }
 
     LaunchedEffect(adOn, allow, httpsOnly, tpBlock, incog, vpnOn, proxy, pUser, pPass, engine, Doh.enabled, tabs.size) {
         forceHttps = httpsOnly; searchEngine = engine
@@ -1450,6 +1685,9 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     if (vm.sheet) ModalBottomSheet({ vm.closeSheet() }, containerColor = Sf) { PickerContent(vm) }
     if (showExt) ExtensionsSheet(act) { showExt = false }
     GeckoHost.permAsk?.let { PermDialog(it) }
+    GeckoHost.popup?.let { PopupDialog(it) }
+    GeckoHost.saveAsk?.let { SaveLoginDialog(it) }
+    GeckoHost.selectAsk?.let { SelectLoginDialog(it) }
     if (onb) Onboarding(act, engine, { engine = it }, { treePicker.launch(null) }) { vm.prefs.setBool("onb", true); onb = false }
 
     if (showTools) ModalBottomSheet({ showTools = false }, containerColor = Sf) {

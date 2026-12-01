@@ -9,10 +9,14 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.Autocomplete
 import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
@@ -39,6 +43,79 @@ object GeckoHost {
 
     const val BUILTIN_ID = "mf@gatra.search"
 
+    // ---------- Sandi tersimpan ----------
+    class SaveAsk(val origin: String, val user: String, val update: Boolean, val ok: () -> Unit, val never: () -> Unit, val no: () -> Unit)
+    class SelectAsk(val users: List<String>, val pick: (Int) -> Unit, val cancel: () -> Unit)
+    var saveAsk by mutableStateOf<SaveAsk?>(null)
+    var selectAsk by mutableStateOf<SelectAsk?>(null)
+
+    private fun entry(l: Vault.Login) = Autocomplete.LoginEntry.Builder().guid(l.id).origin(l.origin).formActionOrigin(l.origin).username(l.user).password(l.pass).build()
+
+    private val storage = object : Autocomplete.StorageDelegate {
+        override fun onLoginFetch(domain: String): GeckoResult<Array<Autocomplete.LoginEntry>>? =
+            GeckoResult.fromValue(Vault.forDomain(domain).map { entry(it) }.toTypedArray())
+        override fun onLoginSave(login: Autocomplete.LoginEntry) {
+            val o: String? = login.origin
+            if (o != null && Vault.enabled) Vault.save(o, login.username ?: "", login.password ?: "")
+        }
+    }
+
+    val promptDel = object : GeckoSession.PromptDelegate {
+        override fun onLoginSave(session: GeckoSession, request: GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSaveOption>): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+            val opt = request.options.firstOrNull() ?: return null
+            val e = opt.value
+            val origin: String = e.origin ?: return null
+            val user = e.username ?: ""; val pass = e.password ?: ""
+            val old = Vault.find(origin, user)
+            if (!Vault.enabled || Vault.isNever(origin) || old?.pass == pass) return GeckoResult.fromValue(request.dismiss())
+            val r = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+            saveAsk = SaveAsk(origin, user, old != null,
+                { saveAsk = null; r.complete(request.confirm(opt)) },
+                { saveAsk = null; Vault.neverFor(origin); r.complete(request.dismiss()) },
+                { saveAsk = null; r.complete(request.dismiss()) })
+            return r
+        }
+        override fun onLoginSelect(session: GeckoSession, request: GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSelectOption>): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+            val opts = request.options.toList()
+            if (opts.isEmpty() || !Vault.enabled) return null
+            val r = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+            selectAsk = SelectAsk(opts.map { it.value.username ?: "(tanpa nama)" },
+                { i -> selectAsk = null; r.complete(request.confirm(opts[i])) },
+                { selectAsk = null; r.complete(request.dismiss()) })
+            return r
+        }
+    }
+
+    /** Aksi toolbar (popup) tiap ekstensi: ikon, judul, badge. */
+    val actions = mutableStateMapOf<String, WebExtension.Action>()
+    val icons = mutableStateMapOf<String, Bitmap>()
+    var popup by mutableStateOf<GeckoSession?>(null)
+    var popupName by mutableStateOf("")
+
+    fun closePopup() { popup?.let { runCatching { it.close() } }; popup = null }
+
+    private fun openPopup(e: WebExtension): GeckoResult<GeckoSession> {
+        closePopup()
+        val s = GeckoSession()
+        s.contentDelegate = object : GeckoSession.ContentDelegate { override fun onCloseRequest(session: GeckoSession) { closePopup() } }
+        s.open(rt)
+        popup = s; popupName = if (e.id == BUILTIN_ID) "Gatra Helper" else e.metaData?.name ?: e.id
+        DebugLog.add("EKSTENSI", "popup dibuka: $popupName")
+        return GeckoResult.fromValue(s)
+    }
+
+    private val actionDel = object : WebExtension.ActionDelegate {
+        override fun onBrowserAction(extension: WebExtension, session: GeckoSession?, action: WebExtension.Action) {
+            if (session != null) return
+            actions[extension.id] = action
+            action.icon?.get(96)?.accept({ b -> if (b != null) icons[extension.id] = b }, { })
+        }
+        override fun onOpenPopup(extension: WebExtension, action: WebExtension.Action): GeckoResult<GeckoSession>? = openPopup(extension)
+        override fun onTogglePopup(extension: WebExtension, action: WebExtension.Action): GeckoResult<GeckoSession>? = openPopup(extension)
+    }
+    fun hook(e: WebExtension?) { if (e != null && e.id != BUILTIN_ID && !e.isBuiltIn) e.setActionDelegate(actionDel) }
+    fun clickAction(id: String) { actions[id]?.let { DebugLog.add("EKSTENSI", "klik aksi $id"); it.click() } }
+
     /** Permintaan izin saat memasang ekstensi (dialog ditampilkan oleh UI). */
     class PermAsk(val name: String, val perms: List<String>, val origins: List<String>, val result: GeckoResult<WebExtension.PermissionPromptResponse>)
     var permAsk by mutableStateOf<PermAsk?>(null)
@@ -53,7 +130,7 @@ object GeckoHost {
     }
 
     fun extList(cb: (List<WebExtension>) -> Unit) {
-        rt.webExtensionController.list().accept({ l -> cb(l.orEmpty().sortedByDescending { it.id == BUILTIN_ID }) }, { t -> DebugLog.add("EKSTENSI", "gagal membaca daftar: ${t?.message}"); cb(emptyList()) })
+        rt.webExtensionController.list().accept({ l -> l.orEmpty().forEach { hook(it) }; cb(l.orEmpty().sortedByDescending { it.id == BUILTIN_ID }) }, { t -> DebugLog.add("EKSTENSI", "gagal membaca daftar: ${t?.message}"); cb(emptyList()) })
     }
     fun extSet(e: WebExtension, on: Boolean, done: () -> Unit) {
         if (e.id == BUILTIN_ID) return
@@ -76,6 +153,34 @@ object GeckoHost {
         }
         install(xpi, msg)
     }
+    fun extInstallXpi(xpi: String, msg: (String) -> Unit) = install(xpi, msg)
+
+    // ---------- Katalog AMO (cari & jelajahi seperti Firefox) ----------
+    class Addon(val guid: String, val name: String, val summary: String, val icon: String, val xpi: String, val users: Long, val rating: Double)
+    private val amo = OkHttpClient.Builder().dns(DohDns).connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS).readTimeout(12, java.util.concurrent.TimeUnit.SECONDS).build()
+    private fun JSONObject.loc(k: String): String = when (val v = opt(k)) {
+        is String -> v
+        is JSONObject -> v.optString("en-US").ifEmpty { v.keys().asSequence().firstOrNull()?.let { v.optString(it) } ?: "" }
+        else -> ""
+    }
+    /** Kosong = ekstensi terpopuler untuk Android. Hasil dipanggil di thread latar. */
+    fun amoSearch(q: String, cb: (List<Addon>?, String?) -> Unit) {
+        Thread {
+            try {
+                val url = "https://addons.mozilla.org/api/v5/addons/search/?app=android&type=extension&sort=${if (q.isBlank()) "users" else "relevance,users"}&page_size=30&lang=id" + if (q.isBlank()) "" else "&q=${Uri.encode(q.trim())}"
+                val body = amo.newCall(Request.Builder().url(url).header("Accept", "application/json").build()).execute().use { if (it.isSuccessful) it.body?.string() else throw RuntimeException("HTTP ${it.code}") }
+                val arr = JSONObject(body ?: "{}").optJSONArray("results")
+                val out = (0 until (arr?.length() ?: 0)).mapNotNull { arr!!.optJSONObject(it) }.mapNotNull { o ->
+                    val xpi = o.optJSONObject("current_version")?.optJSONObject("file")?.optString("url").orEmpty()
+                    if (xpi.isEmpty()) null else Addon(o.optString("guid"), o.loc("name"), o.loc("summary"), o.optString("icon_url"), xpi,
+                        o.optLong("average_daily_users"), o.optJSONObject("ratings")?.optDouble("average") ?: 0.0)
+                }
+                DebugLog.add("EKSTENSI", "katalog AMO q='$q' hasil=${out.size}")
+                cb(out, null)
+            } catch (e: Exception) { DebugLog.add("EKSTENSI", "katalog AMO gagal: ${e.message}"); cb(null, "Gagal memuat katalog: ${e.message ?: e.javaClass.simpleName}") }
+        }.start()
+    }
+
     fun extInstallFile(u: Uri, msg: (String) -> Unit) {
         try {
             val f = java.io.File(ctx.cacheDir, "pasang.xpi")
@@ -86,7 +191,7 @@ object GeckoHost {
     private fun install(uri: String, msg: (String) -> Unit) {
         DebugLog.add("EKSTENSI", "memasang $uri")
         rt.webExtensionController.install(uri, WebExtensionController.INSTALLATION_METHOD_MANAGER).accept(
-            { e -> DebugLog.add("EKSTENSI", "terpasang: ${e?.metaData?.name}"); msg("Terpasang: ${e?.metaData?.name ?: ""}") },
+            { e -> hook(e); DebugLog.add("EKSTENSI", "terpasang: ${e?.metaData?.name}"); msg("Terpasang: ${e?.metaData?.name ?: ""}") },
             { t -> DebugLog.add("EKSTENSI", "gagal pasang: ${t?.message}"); msg(if (permAsk == null && t?.message?.contains("USER_CANCELED") == true) "Dibatalkan" else "Gagal memasang: ${t?.message}") })
     }
 
@@ -117,7 +222,11 @@ object GeckoHost {
         if (::rt.isInitialized) return
         ctx = c.applicationContext
         rt = GeckoRuntime.create(ctx)
+        Vault.init(ctx)
+        rt.settings.setLoginAutofillEnabled(true)
+        rt.setAutocompleteStorageDelegate(storage)
         rt.webExtensionController.promptDelegate = prompt
+        rt.webExtensionController.list().accept({ l -> l?.forEach { hook(it) } }, { })
         rt.settings.contentBlocking.setAntiTracking(ContentBlocking.AntiTracking.DEFAULT or ContentBlocking.AntiTracking.CRYPTOMINING)
         rt.webExtensionController.ensureBuiltIn("resource://android/assets/mf/", "mf@gatra.search").accept({ e ->
             if (e != null) { ext = e; e.setMessageDelegate(bg, "browser"); tabs.toList().forEach { it.attach(e) }; DebugLog.add("EKSTENSI", "Gatra Helper termuat") }
@@ -294,6 +403,7 @@ class GWeb(
         session.contentDelegate = cont
         session.scrollDelegate = scr
         session.contentBlockingDelegate = blk
+        session.promptDelegate = GeckoHost.promptDel
         session.open(GeckoHost.rt)
         GeckoHost.tabs += this
         GeckoHost.ext?.let { attach(it) }
