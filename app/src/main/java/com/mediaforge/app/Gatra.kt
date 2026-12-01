@@ -142,7 +142,7 @@ object Gatra {
                 ref.set(w)
                 w.settings.javaScriptEnabled = true
                 w.settings.domStorageEnabled = true
-                w.settings.userAgentString = android.webkit.WebSettings.getDefaultUserAgent(c).replace("; wv", "").replace("Version/4.0 ", "")
+                w.settings.userAgentString = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                 w.webViewClient = object : android.webkit.WebViewClient() {
                     override fun onPageFinished(v: android.webkit.WebView, u: String?) {
                         if (!done.compareAndSet(false, true)) return
@@ -169,14 +169,22 @@ object Gatra {
 
     private fun bing(q: String, first: Int = 1): List<R> {
         val h = getBing("https://www.bing.com/search?q=${Uri.encode(q)}&setlang=id&cc=ID&first=$first") ?: return emptyList()
-        val out = Jsoup.parse(h).select("li.b_algo, #b_results > li:has(h2 > a)").mapNotNull { e ->
+        val doc = Jsoup.parse(h)
+        var out = doc.select("li.b_algo, #b_results > li:has(h2 > a)").mapNotNull { e ->
             val a = e.selectFirst("h2 a") ?: return@mapNotNull null
             val u = unBing(a.attr("href")); if (!u.startsWith("http")) return@mapNotNull null
             R(u, a.text(), e.selectFirst(".b_caption p, p.b_lineclamp2, p.b_lineclamp3, p.b_lineclamp4, .b_algoSlug, .b_snippet")?.text() ?: "")
         }
+        if (out.isEmpty()) { // cadangan: tata letak lain -> ambil semua judul h2 yang berisi tautan keluar
+            out = doc.select("h2 a[href]").mapNotNull { a ->
+                val u = unBing(a.attr("href"))
+                if (!u.startsWith("http") || Uri.parse(u).host.orEmpty().endsWith("bing.com") || a.text().isBlank()) return@mapNotNull null
+                val box = a.closest("li") ?: a.parent()?.parent()
+                R(u, a.text(), box?.selectFirst("p, .b_caption, .b_snippet")?.text() ?: "")
+            }.distinctBy { it.url }
+        }
         if (out.isEmpty()) {
-            val d = Jsoup.parse(h)
-            DebugLog.add("GATRA", "bing kosong: judul=${d.title()} isi=${d.text().take(150)}")
+            DebugLog.add("GATRA", "bing kosong: judul=${doc.title()} h2=${doc.select("h2").size} wadah=${doc.select("#b_results > *").take(6).joinToString { it.tagName() + "." + it.className() }}")
             errs.add(if ("captcha" in h.lowercase()) "bing.com: meminta verifikasi" else "bing.com: hasil tidak dikenali")
         }
         return out
