@@ -18,6 +18,9 @@ object DebugLog {
     private val fmt = SimpleDateFormat("dd/MM HH:mm:ss.SSS", Locale.US)
     var rev by mutableStateOf(0)
         private set
+    // rev hanya boleh diubah di thread utama DI LUAR komposisi, jadi selalu lewat post (digabung agar tidak membanjiri).
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private val pending = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun init(c: Context) {
         if (file != null) return
@@ -40,7 +43,7 @@ object DebugLog {
             while (buf.size > MAX) buf.removeFirst()
             runCatching { file?.appendText(line + "\n") }
         }
-        rev++
+        if (pending.compareAndSet(false, true)) main.post { pending.set(false); rev++ }
     }
 
     fun text(last: Int = MAX): String = synchronized(this) { buf.toList().takeLast(last).joinToString("\n") }
