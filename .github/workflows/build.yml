@@ -70,11 +70,6 @@ jobs:
           set -o pipefail
           gradle assembleRelease --no-daemon -PgeckoVersion="$LATEST" 2>&1 | tee up.log
 
-      - name: Build dengan GeckoView terkunci (cadangan)
-        id: pin
-        if: env.UPGRADE != 'true' || steps.up.outcome == 'failure'
-        run: gradle clean assembleRelease --no-daemon --stacktrace -PgeckoVersion="$PIN"
-
       - name: Beritahu bila upgrade GeckoView gagal
         if: steps.up.outcome == 'failure'
         run: |
@@ -85,6 +80,11 @@ jobs:
             gh issue create --title "$TITLE" --body "$BODY" || true
             [ -n "$NTFY_TOPIC" ] && curl -s -H "Title: Gatra: upgrade GeckoView gagal" -H "Priority: high" -d "GeckoView $LATEST gagal build. Dipakai versi $PIN. Lihat Issues di GitHub." "https://ntfy.sh/$NTFY_TOPIC" || true
           fi
+
+      - name: Build dengan GeckoView terkunci (cadangan)
+        id: pin
+        if: env.UPGRADE != 'true' || steps.up.outcome == 'failure'
+        run: gradle clean assembleRelease --no-daemon --stacktrace -PgeckoVersion="$PIN"
 
       - name: Verifikasi APK (utuh, rata, bertanda tangan)
         run: |
