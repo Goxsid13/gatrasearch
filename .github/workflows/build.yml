@@ -63,33 +63,14 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Build dengan GeckoView terbaru (percobaan upgrade)
-        id: up
-        if: env.UPGRADE == 'true'
-        continue-on-error: true
+      - name: Build (GeckoView $LATEST, tanpa cadangan)
         run: |
           set -o pipefail
-          gradle assembleRelease --no-daemon -PgeckoVersion="$LATEST" 2>&1 | tee up.log
-
-      - name: Beritahu bila upgrade GeckoView gagal
-        if: steps.up.outcome == 'failure'
-        run: |
-          ERR=$(grep -E '^e: |error:|What went wrong' -A1 up.log | head -30 | sed 's#file:///home/runner/work/[^/]*/[^/]*/##')
-          TITLE="Upgrade GeckoView $LATEST gagal build"
-          BODY=$(printf 'Build dengan GeckoView %s gagal, jadi APK dibuat dengan versi terkunci %s.\n\nGalat:\n```\n%s\n```\nRun: %s/%s/actions/runs/%s' "$LATEST" "$PIN" "$ERR" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
-          if [ -z "$(gh issue list --state open --search "$TITLE in:title" --json number -q '.[0].number')" ]; then
-            gh issue create --title "$TITLE" --body "$BODY" || true
-            [ -n "$NTFY_TOPIC" ] && curl -s -H "Title: Gatra: upgrade GeckoView gagal" -H "Priority: high" -d "GeckoView $LATEST gagal build. Dipakai versi $PIN. Lihat Issues di GitHub." "https://ntfy.sh/$NTFY_TOPIC" || true
-          fi
-
-      - name: Build dengan GeckoView terkunci (cadangan)
-        id: pin
-        if: env.UPGRADE != 'true' || steps.up.outcome == 'failure'
-        run: gradle clean assembleRelease --no-daemon --stacktrace -PgeckoVersion="$PIN"
+          gradle clean assembleRelease --no-daemon --stacktrace -PgeckoVersion="$LATEST" 2>&1 | tee build.log
 
       - name: Verifikasi APK (utuh, rata, bertanda tangan)
         run: |
-          BT="$ANDROID_HOME/build-tools/35.0.0"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           APK=$(ls app/build/outputs/apk/release/*.apk)
           ls -l "$APK"
           unzip -tq "$APK"
@@ -103,8 +84,8 @@ jobs:
 
       - name: Terbitkan rilis (untuk pembaruan otomatis di aplikasi)
         run: |
-          USED="$PIN"; [ "$UPGRADE" = "true" ] && [ "${{ steps.up.outcome }}" = "success" ] && USED="$LATEST"
-          BT="$ANDROID_HOME/build-tools/35.0.0"
+          USED="$LATEST"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           APK=$(ls app/build/outputs/apk/release/*.apk)
           BADGE=$("$BT/aapt2" dump badging "$APK" | grep "^package")
           VC=$(echo "$BADGE" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p")
@@ -115,7 +96,7 @@ jobs:
           echo "USED=$USED" >> "$GITHUB_ENV"
 
       - name: Kunci versi GeckoView baru (upgrade berhasil)
-        if: env.UPGRADE == 'true' && steps.up.outcome == 'success'
+        if: env.UPGRADE == 'true'
         run: |
           echo "$LATEST" > gecko.version
           git config user.name "github-actions"
@@ -129,6 +110,7 @@ jobs:
         if: failure()
         run: |
           TITLE="Build gagal: $(date -u +%F)"
-          BODY="Build Gatra gagal (juga dengan GeckoView terkunci $PIN). Lihat: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          ERR=$(grep -E '^e: |error:|What went wrong|requires|Could not' -A2 build.log 2>/dev/null | head -40 | sed 's#file:///home/runner/work/[^/]*/[^/]*/##')
+          BODY=$(printf 'Build GeckoView %s gagal (tanpa cadangan; terkunci %s).\n\nGalat:\n```\n%s\n```\nRun: %s/%s/actions/runs/%s' "$LATEST" "$PIN" "$ERR" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
           gh issue create --title "$TITLE" --body "$BODY" || true
           [ -n "$NTFY_TOPIC" ] && curl -s -H "Title: Gatra: build GAGAL" -H "Priority: urgent" -d "$BODY" "https://ntfy.sh/$NTFY_TOPIC" || true
