@@ -121,7 +121,7 @@ object GeckoHost {
     var permAsk by mutableStateOf<PermAsk?>(null)
 
     private val prompt = object : WebExtensionController.PromptDelegate {
-        override fun onInstallPromptRequest(extension: WebExtension, permissions: Array<String>, origins: Array<String>): GeckoResult<WebExtension.PermissionPromptResponse>? {
+        override fun onInstallPromptRequest(extension: WebExtension, permissions: Array<String>, origins: Array<String>, dataCollectionPermissions: Array<String>): GeckoResult<WebExtension.PermissionPromptResponse>? {
             val r = GeckoResult<WebExtension.PermissionPromptResponse>()
             DebugLog.add("EKSTENSI", "minta izin: ${extension.metaData.name} ${permissions.toList()} ${origins.toList()}")
             permAsk = PermAsk(extension.metaData.name ?: extension.id, permissions.toList(), origins.toList(), r)

@@ -985,7 +985,7 @@ private fun permLabel(p: String) = when (p) {
 
 @Composable
 private fun PermDialog(a: GeckoHost.PermAsk) {
-    fun answer(ok: Boolean) { a.result.complete(WebExtension.PermissionPromptResponse(ok, false)); GeckoHost.permAsk = null }
+    fun answer(ok: Boolean) { a.result.complete(WebExtension.PermissionPromptResponse(ok, false, false)); GeckoHost.permAsk = null }
     val items = (a.perms + a.origins).distinct().map { permLabel(it) }.distinct()
     AlertDialog(
         onDismissRequest = { answer(false) },
