@@ -33,6 +33,16 @@ android {
 // Versi GeckoView: dari -PgeckoVersion (CI) atau berkas gecko.version (versi terkunci yang terbukti berhasil build).
 val geckoVersion: String = (findProperty("geckoVersion") as String?)?.takeIf { it.isNotBlank() } ?: rootProject.file("gecko.version").readText().trim()
 
+// GeckoView baru menarik androidx terbaru yang butuh AGP 9.1+. Tahan ke versi yang cocok AGP 8.9 (hanya saat uji upgrade; build terkunci tidak berubah).
+if (geckoVersion != rootProject.file("gecko.version").readText().trim()) {
+    configurations.configureEach {
+        resolutionStrategy.eachDependency {
+            if (requested.group == "androidx.lifecycle") useVersion("2.9.4")
+            if (requested.group == "androidx.core" && (requested.name == "core" || requested.name == "core-ktx")) useVersion("1.16.0")
+        }
+    }
+}
+
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
     implementation("androidx.compose.material3:material3")
