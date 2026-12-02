@@ -3,15 +3,17 @@ import java.util.Date
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
 base.archivesName.set("GatraSearch") // hasil: GatraSearch-debug.apk / GatraSearch-release.apk
 
+// Versi GeckoView: dari -PgeckoVersion (CI) atau berkas gecko.version (versi terkunci yang terbukti berhasil build).
+val geckoVersion: String = (findProperty("geckoVersion") as String?)?.takeIf { it.isNotBlank() } ?: rootProject.file("gecko.version").readText().trim()
+
 android {
     namespace = "com.mediaforge.app"
-    compileSdk = 36
+    compileSdk = 37 // GeckoView 161 butuh API 37 (AGP 9.1+)
     defaultConfig {
         applicationId = "com.mediaforge.app"
         minSdk = 29
@@ -27,21 +29,10 @@ android {
     }
     buildFeatures { compose = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
-    kotlinOptions { jvmTarget = "17" }
 }
 
-// Versi GeckoView: dari -PgeckoVersion (CI) atau berkas gecko.version (versi terkunci yang terbukti berhasil build).
-val geckoVersion: String = (findProperty("geckoVersion") as String?)?.takeIf { it.isNotBlank() } ?: rootProject.file("gecko.version").readText().trim()
+kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 
-// GeckoView baru menarik androidx terbaru yang butuh AGP 9.1+. Tahan ke versi yang cocok AGP 8.9 (hanya saat uji upgrade; build terkunci tidak berubah).
-if (geckoVersion != rootProject.file("gecko.version").readText().trim()) {
-    configurations.configureEach {
-        resolutionStrategy.eachDependency {
-            if (requested.group == "androidx.lifecycle") useVersion("2.9.4")
-            if (requested.group == "androidx.core" && (requested.name == "core" || requested.name == "core-ktx")) useVersion("1.16.0")
-        }
-    }
-}
 
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
