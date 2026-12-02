@@ -11,7 +11,7 @@ base.archivesName.set("GatraSearch") // hasil: GatraSearch-debug.apk / GatraSear
 
 android {
     namespace = "com.mediaforge.app"
-    compileSdk = 35
+    compileSdk = 36
     defaultConfig {
         applicationId = "com.mediaforge.app"
         minSdk = 29
