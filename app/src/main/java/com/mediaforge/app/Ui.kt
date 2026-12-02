@@ -896,6 +896,20 @@ private fun SettingsScreen(
                 ActionBtn("Hapus bookmark", Blue, Modifier.weight(1f), onClick = onClearBm)
             }
         }
+        Section("Pembaruan aplikasi", Blue, Icons.Default.Refresh) {
+            var on by remember { mutableStateOf(Updater.enabled(act)) }
+            val permL = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
+            var bg by remember { mutableStateOf(Updater.background(act)) }
+            SwitchRow("Pembaruan otomatis", "Dicek saat aplikasi dibuka, lalu dipasang otomatis. Tanpa notifikasi.", on, Blue) { v ->
+                on = v; Updater.setEnabled(act, v)
+                if (v && !Updater.canInstall(act)) permL.launch(Updater.permIntent(act))
+            }
+            SwitchRow("Cek di latar belakang", "Opsional: tiap 2 hari (±09.00/21.00). Notifikasi hanya jika ada versi baru.", bg, Blue) { v -> bg = v; Updater.setBackground(act, v) }
+            Text(Updater.status.ifEmpty { "Versi terpasang: ${Updater.versionName(act)}" }, style = MaterialTheme.typography.bodySmall, color = Muted)
+            ActionBtn(if (Updater.checking) "Memeriksa…" else "Cek pembaruan sekarang", Blue, enabled = !Updater.checking) {
+                if (!Updater.canInstall(act)) permL.launch(Updater.permIntent(act)) else Thread { Updater.runCheck(act, false) }.start()
+            }
+        }
         Section("Sandi & Privasi", Blue, Icons.Default.Lock) {
             var showPw by remember { mutableStateOf(false) }
             var showPol by remember { mutableStateOf(false) }
@@ -1000,7 +1014,7 @@ private fun AmoIcon(url: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ExtensionsSheet(act: Activity, onBrowse: () -> Unit, onClose: () -> Unit) {
+private fun ExtensionsSheet(act: Activity, onClose: () -> Unit) {
     var list by remember { mutableStateOf<List<WebExtension>>(emptyList()) }
     var link by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -1053,7 +1067,6 @@ private fun ExtensionsSheet(act: Activity, onBrowse: () -> Unit, onClose: () -> 
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-            ActionBtn("Jelajahi addons.mozilla.org", Blue, Modifier.fillMaxWidth()) { onBrowse(); onClose() }
             OutlinedTextField(q, { q = it }, Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text("Cari ekstensi, mis. uBlock, dark mode") },
                 leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) },
                 trailingIcon = { if (q.isNotEmpty()) IconButton({ q = ""; find("") }) { Icon(Icons.Default.Close, "Hapus", tint = Muted) } },
@@ -1469,8 +1482,6 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     var showTools by remember { mutableStateOf(false) }
     var showTabs by remember { mutableStateOf(false) }
     var showExt by remember { mutableStateOf(false) }
-    var amoBusy by remember { mutableStateOf(false) }
-    val amoPage = Regex("""addons\.mozilla\.org/[^?#]*?/addon/([^/?#]+)""").containsMatchIn(input)
     var onb by remember { mutableStateOf(!vm.prefs.bool("onb", false)) }
     var barsOn by remember { mutableStateOf(true) }
     var tick by remember { mutableIntStateOf(0) }
@@ -1654,7 +1665,7 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
                         Row(Modifier.fillMaxWidth().background(Sf).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                             BarBtn({ if (c.web.canGoBack()) c.web.goBack() else c.home = true }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali", Modifier.size(22.dp), tint = BarIc) }
                             BarBtn({ c.home = true }) { Icon(Icons.Default.Home, "Beranda", Modifier.size(22.dp), tint = BarIc) }
-                            BarBtn({ addTab() }) { Icon(Icons.Default.Add, "Halaman baru", Modifier.size(26.dp), tint = BarIc) }
+                            BarBtn({ tab = Tab.DOWNLOADS }) { BadgedBox(badge = { if (activeCount > 0) Badge { Text("$activeCount") } }) { Icon(IcDownload, "Unduhan", Modifier.size(22.dp), tint = BarIc) } }
                             BarBtn({ cur()?.let { snap(it) }; showTabs = true }) {
                                 Surface(Modifier.size(24.dp), shape = RoundedCornerShape(6.dp), color = Color.Transparent, border = BorderStroke(1.5.dp, BarIc)) {
                                     Box(contentAlignment = Alignment.Center) { Text("${tabs.size}", color = BarIc, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
@@ -1676,18 +1687,6 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
                             }
                         }
                     }
-                    if (amoPage && !showTabs && !fs) {
-                        Surface(
-                            Modifier.align(Alignment.BottomCenter).padding(bottom = if (barsOn) 60.dp else 16.dp)
-                                .clickable(enabled = !amoBusy) {
-                                    amoBusy = true
-                                    GeckoHost.extInstallUrl(input) { m -> act.runOnUiThread { amoBusy = false; toast(m) } }
-                                },
-                            shape = RoundedCornerShape(24.dp), color = Blue, shadowElevation = 6.dp
-                        ) {
-                            Text(if (amoBusy) "  Memasang…  " else "  Pasang ekstensi ini di Gatra  ", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp))
-                        }
-                    }
                 }
             }
             if (!onPage) ForgeNav(tab, activeCount, tabs.size, { cur()?.let { snap(it) }; showTabs = true }, onTab)
@@ -1698,7 +1697,7 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     }
 
     if (vm.sheet) ModalBottomSheet({ vm.closeSheet() }, containerColor = Sf) { PickerContent(vm) }
-    if (showExt) ExtensionsSheet(act, { go("https://addons.mozilla.org/id/android/") }) { showExt = false }
+    if (showExt) ExtensionsSheet(act) { showExt = false }
     GeckoHost.permAsk?.let { PermDialog(it) }
     GeckoHost.popup?.let { PopupDialog(it) }
     GeckoHost.saveAsk?.let { SaveLoginDialog(it) }

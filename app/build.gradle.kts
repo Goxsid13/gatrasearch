@@ -30,6 +30,9 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 
+// Versi GeckoView: dari -PgeckoVersion (CI) atau berkas gecko.version (versi terkunci yang terbukti berhasil build).
+val geckoVersion: String = (findProperty("geckoVersion") as String?)?.takeIf { it.isNotBlank() } ?: rootProject.file("gecko.version").readText().trim()
+
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
     implementation("androidx.compose.material3:material3")
@@ -43,5 +46,6 @@ dependencies {
     implementation("androidx.webkit:webkit:1.11.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jsoup:jsoup:1.17.2")
-    implementation("org.mozilla.geckoview:geckoview-omni:139.0.20250609112858")
+    implementation("androidx.work:work-runtime:2.9.1")
+    implementation("org.mozilla.geckoview:geckoview-omni:$geckoVersion")
 }

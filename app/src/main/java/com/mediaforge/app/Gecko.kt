@@ -108,7 +108,7 @@ object GeckoHost {
         override fun onBrowserAction(extension: WebExtension, session: GeckoSession?, action: WebExtension.Action) {
             if (session != null) return
             actions[extension.id] = action
-            action.icon?.getBitmap(96)?.accept({ b -> if (b != null) icons[extension.id] = b }, { })
+            action.icon?.get(96)?.accept({ b -> if (b != null) icons[extension.id] = b }, { })
         }
         override fun onOpenPopup(extension: WebExtension, action: WebExtension.Action): GeckoResult<GeckoSession>? = openPopup(extension)
         override fun onTogglePopup(extension: WebExtension, action: WebExtension.Action): GeckoResult<GeckoSession>? = openPopup(extension)
@@ -366,11 +366,6 @@ class GWeb(
             if (u.startsWith("https://gatra.local/")) { loadUrl(GatraServer.base() + u.removePrefix("https://gatra.local")); return deny() }
             if (u.startsWith("http://127.0.0.1:") && !u.startsWith(GatraServer.base())) {
                 loadUrl(GatraServer.base() + "/" + u.substringAfter("http://127.0.0.1:").substringAfter('/')); return deny()
-            }
-            if (sc.startsWith("http") && u.substringBefore('?').substringBefore('#').endsWith(".xpi")) {
-                DebugLog.add("EKSTENSI", "tautan .xpi dicegat: $u")
-                GeckoHost.extInstallXpi(u) { m -> android.os.Handler(android.os.Looper.getMainLooper()).post { android.widget.Toast.makeText(GeckoHost.ctx, m, android.widget.Toast.LENGTH_LONG).show() } }
-                return deny()
             }
             if (sc !in okSchemes) return deny()
             if (httpsOnly && sc == "http" && !isLocal(u)) { loadUrl("https://" + u.removePrefix("http://")); return deny() }

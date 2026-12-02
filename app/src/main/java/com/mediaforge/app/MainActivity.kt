@@ -23,5 +23,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handle(i: Intent?) { if (i?.action == Intent.ACTION_VIEW) i.dataString?.takeIf { it.startsWith("http") }?.let { Incoming.url = it } }
 
-    override fun onStop() { Hooks.save?.invoke(); super.onStop() }
+    override fun onStart() { super.onStart(); Updater.foreground = true; Updater.onOpen(applicationContext) }
+
+    override fun onStop() { Updater.foreground = false; Hooks.save?.invoke(); super.onStop() }
 }
