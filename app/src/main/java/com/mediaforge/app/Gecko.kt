@@ -437,9 +437,10 @@ object GatraServer {
             val target = line.split(" ").getOrNull(1) ?: "/"
             val u = Uri.parse("http://127.0.0.1$target")
             val fav = u.path == "/favicon.ico"
+            val api = u.path == "/save" || u.path == "/share"
             val body = if (fav) ByteArray(0) else Gatra.html(GeckoHost.ctx, u).toByteArray()
             val out = s.getOutputStream()
-            out.write("HTTP/1.1 ${if (fav) "404 Not Found" else "200 OK"}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray())
+            out.write("HTTP/1.1 ${if (fav) "404 Not Found" else "200 OK"}\r\nContent-Type: ${if (api) "application/json" else "text/html"}; charset=utf-8\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray())
             out.write(body); out.flush()
         } catch (_: Exception) {}
     }
