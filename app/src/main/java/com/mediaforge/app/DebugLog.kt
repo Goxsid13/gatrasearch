@@ -54,3 +54,18 @@ object DebugLog {
         add("APP", "log dihapus")
     }
 }
+
+private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+/** Jalankan di thread utama (langsung bila sudah di sana), supaya state Compose tidak berubah dari thread lain saat komposisi. */
+fun onMain(block: () -> Unit) {
+    if (android.os.Looper.myLooper() === android.os.Looper.getMainLooper()) block() else mainHandler.post(block)
+}
+
+/** State Compose yang aman ditulis dari thread latar: tulisan dari thread lain ditunda ke thread utama; pembaca di thread yang sama langsung melihat nilai terbaru. */
+class MainState<T>(init: T) {
+    @Volatile private var now: T = init
+    private var st by mutableStateOf(init)
+    operator fun getValue(r: Any?, p: kotlin.reflect.KProperty<*>): T { @Suppress("UNUSED_VARIABLE") val s = st; return now }
+    operator fun setValue(r: Any?, p: kotlin.reflect.KProperty<*>, v: T) { now = v; onMain { st = v } }
+}

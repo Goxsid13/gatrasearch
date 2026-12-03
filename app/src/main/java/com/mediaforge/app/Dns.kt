@@ -32,7 +32,7 @@ object Doh {
         DohProvider("quad9", "Quad9", "https://dns.quad9.net/dns-query", listOf("9.9.9.9", "149.112.112.112"))
     )
     var enabled by mutableStateOf(true)
-    var status by mutableStateOf("")
+    var status by MainState("")
     private var prefs: Prefs? = null
     @Volatile private var resolver: DnsOverHttps? = null
     private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()

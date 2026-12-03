@@ -41,8 +41,8 @@ object Updater {
 
     class Info(val code: Long, val url: String, val name: String, val size: Long)
 
-    var status by mutableStateOf("")
-    var checking by mutableStateOf(false)
+    var status by MainState("")
+    var checking by MainState(false)
     @Volatile var foreground = false
 
     private val http = OkHttpClient.Builder().dns(DohDns).connectTimeout(10, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
