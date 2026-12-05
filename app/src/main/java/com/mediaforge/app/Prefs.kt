@@ -2,8 +2,8 @@ package com.mediaforge.app
 
 import android.content.Context
 
-class Prefs(c: Context) {
-    private val p = c.getSharedPreferences("mediaforge", Context.MODE_PRIVATE)
+class Prefs(c: Context, name: String = "mediaforge") {
+    private val p = c.getSharedPreferences(name, Context.MODE_PRIVATE)
 
     var adBlock: Boolean
         get() = p.getBoolean("ad", true)

@@ -1,6 +1,9 @@
 package com.mediaforge.app
 
 import android.app.Activity
+import android.media.ThumbnailUtils
+import java.io.File
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
@@ -178,6 +181,8 @@ class BrowserVM(private val app: Application) : AndroidViewModel(app) {
     val streams = mutableStateListOf<DetectedVideoStream>()
     val info = mutableStateMapOf<String, StreamInfo>()
     val tasks get() = TaskStore.tasks
+    var space by mutableStateOf("")
+    val shown get() = TaskStore.tasks.filter { it.space == space }
     var ads by mutableIntStateOf(0)
     var sheet by mutableStateOf(false)
     var pickedUrl by mutableStateOf<String?>(null)
@@ -227,9 +232,9 @@ class BrowserVM(private val app: Application) : AndroidViewModel(app) {
         val safe = title.replace(Regex("""[\\/:*?"<>|]"""), "").trim().take(100).trim().ifBlank { "Video" }
         tasks += DownloadTaskUiState(
             id, title, thumb = s.thumb, referer = s.pageUrl, detail = "${o.label} • ${s.fmt()}",
-            total = o.estimate, fileName = safe
+            total = o.estimate, fileName = safe, space = space
         )
-        TaskStore.src[id] = s to o; closeSheet(); pump()
+        TaskStore.sp[id] = space; TaskStore.src[id] = s to o; closeSheet(); pump()
     }
 
     private fun edit(id: String, f: (DownloadTaskUiState) -> DownloadTaskUiState) {
@@ -512,7 +517,7 @@ private fun TaskCard(t: DownloadTaskUiState, vm: BrowserVM, act: Activity, conta
 }
 
 // ---------- Layar-layar ----------
-private enum class Tab { BROWSER, HISTORY, DOWNLOADS, FILES, SETTINGS }
+private enum class Tab { BROWSER, DOWNLOADS, EXT, PROFILE }
 private class Site(val label: String, val domain: String, val color: Color, val url: String = "https://$domain")
 private fun loadSites(p: Prefs): List<Site> = if (!p.bool("sc_init", false)) sites else p.list("sc").mapNotNull { l ->
     val i = l.indexOf('|'); if (i < 0) null else { val u = l.substring(i + 1); val h = hostOf(u); Site(l.substring(0, i), h, palette[(h.hashCode() and 0x7fffffff) % palette.size], u) }
@@ -669,12 +674,12 @@ private fun HomeScreen(onGo: (String) -> Unit, tasks: List<DownloadTaskUiState>,
 
 @Composable
 private fun DownloadsScreen(vm: BrowserVM, act: Activity) {
-    val n = vm.tasks.count { it.status == TaskStatus.DOWNLOADING || it.status == TaskStatus.MERGING || it.status == TaskStatus.QUEUED }
+    val n = vm.shown.count { it.status == TaskStatus.DOWNLOADING || it.status == TaskStatus.MERGING || it.status == TaskStatus.QUEUED }
     Column(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp)) {
-        Header("Unduhan", if (n > 0) "$n sedang berjalan" else "${vm.tasks.size} item", Blue)
-        if (vm.tasks.isEmpty()) Text("Belum ada unduhan.", color = Muted, modifier = Modifier.padding(vertical = 24.dp))
+        Header("Unduhan", if (n > 0) "$n sedang berjalan" else "${vm.shown.size} item", Blue)
+        if (vm.shown.isEmpty()) Text("Belum ada unduhan.", color = Muted, modifier = Modifier.padding(vertical = 24.dp))
         LazyColumn(contentPadding = PaddingValues(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(vm.tasks.asReversed(), key = { it.id }) { t -> TaskCard(t, vm, act, Panel) }
+            items(vm.shown.asReversed(), key = { it.id }) { t -> TaskCard(t, vm, act, Panel) }
         }
     }
 }
@@ -682,20 +687,22 @@ private fun DownloadsScreen(vm: BrowserVM, act: Activity) {
 @Composable
 private fun UriThumb(act: Activity, uri: Uri, modifier: Modifier) {
     var bmp by remember(uri) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(uri) { bmp = withContext(Dispatchers.IO) { runCatching { act.contentResolver.loadThumbnail(uri, Size(320, 180), null) }.getOrNull() } }
+    LaunchedEffect(uri) { bmp = withContext(Dispatchers.IO) { runCatching { if (uri.scheme == "file") ThumbnailUtils.createVideoThumbnail(File(uri.path!!), Size(320, 180), null) else act.contentResolver.loadThumbnail(uri, Size(320, 180), null) }.getOrNull() } }
     Box(modifier.clip(RoundedCornerShape(10.dp)).background(Bg), contentAlignment = Alignment.Center) {
         bmp?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) } ?: Icon(Icons.Default.PlayArrow, null, tint = Muted)
     }
 }
 
-private class VFile(val uri: Uri, val name: String, val size: Long, val dur: Long)
+private class VFile(val uri: Uri, val name: String, val size: Long, val dur: Long, val enc: Boolean = false)
 
 @Composable
-private fun FilesScreen(act: Activity, doneCount: Int) {
+private fun FilesScreen(act: Activity, doneCount: Int, space: Privacy.Space? = null) {
     var files by remember { mutableStateOf<List<VFile>>(emptyList()) }
     var tick by remember { mutableIntStateOf(0) }
-    LaunchedEffect(tick, doneCount) {
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(tick, doneCount, space?.id) {
         files = withContext(Dispatchers.IO) {
+            if (space != null) return@withContext Privacy.files(act, space).map { VFile(it.uri, it.name, it.size, 0, it.enc) }
             val out = mutableListOf<VFile>(); val base = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
             val tree = Prefs(act).str("tree")
             if (tree.isNotEmpty()) runCatching {
@@ -716,12 +723,18 @@ private fun FilesScreen(act: Activity, doneCount: Int) {
         }
     }
     Column(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp)) {
-        Header("File", "${files.size} video • " + Prefs(act).str("tree").let { if (it.isEmpty()) "Movies/MediaForge" else treeLabel(it) }, Blue)
+        Header("File", "${files.size} video • " + (space?.let { "Privasi: ${it.name}" } ?: Prefs(act).str("tree").let { if (it.isEmpty()) "Movies/MediaForge" else treeLabel(it) }), Blue)
         if (files.isEmpty()) Text("Belum ada file.", color = Muted, modifier = Modifier.padding(vertical = 24.dp))
         LazyColumn(contentPadding = PaddingValues(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(files, key = { it.uri.toString() }) { f ->
                 Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), color = Panel, border = PanelBorder, onClick = {
-                    player = f.uri to f.name
+                    if (f.enc && space != null) {
+                        Toast.makeText(act, "Membuka file…", Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            val out = withContext(Dispatchers.IO) { runCatching { Privacy.decryptToCache(act, space, f.uri, f.name) }.getOrNull() }
+                            if (out != null) player = Uri.fromFile(out) to f.name else Toast.makeText(act, "Gagal membuka file", Toast.LENGTH_SHORT).show()
+                        }
+                    } else player = f.uri to f.name
                 }) {
                     Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         UriThumb(act, f.uri, Modifier.size(96.dp, 56.dp))
@@ -731,7 +744,7 @@ private fun FilesScreen(act: Activity, doneCount: Int) {
                             Text(listOfNotNull(f.dur.takeIf { it > 0 }?.let { (it / 1000.0).fmtDur() }, f.size.formatBytes()).joinToString(" • "),
                                 style = MaterialTheme.typography.bodySmall, color = Muted)
                         }
-                        IconButton({ runCatching { if (DocumentsContract.isDocumentUri(act, f.uri)) DocumentsContract.deleteDocument(act.contentResolver, f.uri) else act.contentResolver.delete(f.uri, null, null) }; tick++ }) { Icon(Icons.Default.Delete, "Hapus", tint = Muted) }
+                        IconButton({ runCatching { if (f.uri.scheme == "file") File(f.uri.path!!).delete() else if (DocumentsContract.isDocumentUri(act, f.uri)) DocumentsContract.deleteDocument(act.contentResolver, f.uri) else act.contentResolver.delete(f.uri, null, null) }; tick++ }) { Icon(Icons.Default.Delete, "Hapus", tint = Muted) }
                     }
                 }
             }
@@ -745,7 +758,7 @@ private fun HistoryScreen(history: List<String>, bookmarks: List<String>, onOpen
     val list = if (bm) bookmarks else history.take(100)
     val chip = FilterChipDefaults.filterChipColors(selectedContainerColor = Blue.copy(alpha = 0.3f), selectedLabelColor = Color.White, labelColor = Color(0xFFD0D3E0))
     Column(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 16.dp)) {
-        Header(if (bm) "Bookmark" else "Riwayat", "${list.size} item", Blue)
+        Header("Profil", (if (bm) "Bookmark" else "Riwayat") + " • ${list.size} item", Blue)
         Row(Modifier.padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             FilterChip(!bm, { bm = false }, { Text("Riwayat") }, colors = chip); FilterChip(bm, { bm = true }, { Text("Bookmark") }, colors = chip)
             Spacer(Modifier.weight(1f))
@@ -1046,7 +1059,7 @@ private fun ExtensionsSheet(act: Activity, onClose: () -> Unit) {
         if (u != null) { busy = true; GeckoHost.extInstallFile(u, ::done) }
     }
     val have = list.map { it.id }.toSet()
-    ModalBottomSheet(onClose, containerColor = Sf) {
+    Box(Modifier.fillMaxSize().background(Bg).statusBarsPadding()) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).navigationBarsPadding().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Ekstensi", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             list.forEach { e ->
@@ -1339,17 +1352,17 @@ private fun RowScope.NavItem(sel: Boolean, c: Color, label: String, onClick: () 
         selectedIconColor = c, selectedTextColor = c, indicatorColor = c.copy(alpha = 0.16f), unselectedIconColor = Muted, unselectedTextColor = Muted))
 
 @Composable
-private fun ForgeNav(tab: Tab, active: Int, tabCount: Int, onTabs: () -> Unit, onTab: (Tab) -> Unit) {
+private fun ForgeNav(tab: Tab, tabsOpen: Boolean, active: Int, tabCount: Int, onTabs: () -> Unit, onTab: (Tab) -> Unit) {
     Column { HorizontalDivider(color = MaterialTheme.colorScheme.outline); NavigationBar(containerColor = Sf, tonalElevation = 0.dp) {
-        NavItem(tab == Tab.BROWSER, Blue, "Browser", { onTab(Tab.BROWSER) }) { Icon(IcGlobe, null) }
-        NavItem(tab == Tab.FILES, Blue, "File", { onTab(Tab.FILES) }) { Icon(IcFolder, null) }
-        NavItem(tab == Tab.DOWNLOADS, Blue, "Unduhan", { onTab(Tab.DOWNLOADS) }) {
-            BadgedBox(badge = { if (active > 0) Badge { Text("$active") } }) { Icon(IcDownload, null) }
-        }
-        NavItem(false, Blue, "Halaman", onTabs) {
+        NavItem(tab == Tab.BROWSER && !tabsOpen, Blue, "Browser", { onTab(Tab.BROWSER) }) { Icon(IcGlobe, null) }
+        NavItem(tabsOpen, Blue, "Halaman", onTabs) {
             Box(Modifier.size(24.dp).border(1.5.dp, Blue, RoundedCornerShape(6.dp)), contentAlignment = Alignment.Center) { Text("$tabCount", color = Blue, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
         }
-        NavItem(tab == Tab.SETTINGS, Blue, "Pengaturan", { onTab(Tab.SETTINGS) }) { Icon(Icons.Default.Settings, null) }
+        NavItem(tab == Tab.DOWNLOADS && !tabsOpen, Blue, "Unduhan", { onTab(Tab.DOWNLOADS) }) {
+            BadgedBox(badge = { if (active > 0) Badge { Text("$active") } }) { Icon(IcDownload, null) }
+        }
+        NavItem(tab == Tab.EXT && !tabsOpen, Blue, "Ekstensi", { onTab(Tab.EXT) }) { Icon(IcPuzzle, null) }
+        NavItem(tab == Tab.PROFILE && !tabsOpen, Blue, "Profil", { onTab(Tab.PROFILE) }) { Icon(Icons.Default.Person, null) }
     } }
 }
 
@@ -1374,80 +1387,160 @@ private fun snap(t: WTab) {
     }
 }
 
-/** Pengalih halaman layar penuh: kartu 2 kolom, pencarian, dan tombol tambah di tengah bawah. */
+@Composable
+private fun ModePill(on: Boolean, onClick: () -> Unit, content: @Composable RowScope.() -> Unit) =
+    Surface(onClick = onClick, shape = RoundedCornerShape(20.dp), color = if (on) Blue.copy(alpha = 0.22f) else SfHi,
+        border = BorderStroke(if (on) 1.5.dp else 1.dp, if (on) Blue else Color(0xFF1F2A44))) {
+        Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+    }
+
+/** Pengalih halaman layar penuh: Halaman | Privasi, kartu 2 kolom, pencarian, tombol tambah, dan bar bawah yang sama. */
 @Composable
 private fun TabSwitcher(tabs: List<WTab>, sel: Int, onSelect: (Int) -> Unit, onClose: (Int) -> Unit,
-    onAdd: () -> Unit, onCloseAll: () -> Unit, onDismiss: () -> Unit) {
+    onAdd: () -> Unit, onCloseAll: () -> Unit, onDismiss: () -> Unit,
+    spaces: List<Privacy.Space>, curSpace: String, onSpace: (String) -> Unit,
+    onCreate: (String, String, String) -> Unit, onDelete: (String) -> Unit,
+    pickedTree: String, onPickTree: () -> Unit, onResetTree: () -> Unit, bar: @Composable () -> Unit) {
     var q by remember { mutableStateOf("") }
+    var mode by remember { mutableIntStateOf(0) }
+    var ask by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var adding by remember { mutableStateOf(false) }
     val shown = tabs.withIndex().filter { q.isBlank() || it.value.title.contains(q, true) || it.value.url.contains(q, true) }
-    Box(Modifier.fillMaxSize().background(Bg)) {
-        Column(Modifier.fillMaxSize().statusBarsPadding()) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Surface(shape = RoundedCornerShape(20.dp), color = SfHi, border = PanelBorder) {
-                    Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(22.dp).border(1.5.dp, Blue, RoundedCornerShape(6.dp)), contentAlignment = Alignment.Center) {
-                            Text("${tabs.size}", color = Blue, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+    Column(Modifier.fillMaxSize().background(Bg)) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ModePill(mode == 0, { mode = 0 }) {
+                        Box(Modifier.size(20.dp).border(1.5.dp, Blue, RoundedCornerShape(6.dp)), contentAlignment = Alignment.Center) {
+                            Text("${tabs.size}", color = Blue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                         Spacer(Modifier.width(8.dp)); Text("Halaman", fontWeight = FontWeight.Medium)
                     }
+                    ModePill(mode == 1, { mode = 1 }) { Icon(Icons.Default.Lock, null, Modifier.size(18.dp), tint = Blue); Spacer(Modifier.width(8.dp)); Text("Privasi", fontWeight = FontWeight.Medium) }
+                    Spacer(Modifier.weight(1f))
+                    if (mode == 0 && tabs.isNotEmpty()) TextButton(onCloseAll) { Text("Tutup semua", color = Muted) }
+                    TextButton(onDismiss) { Text("Selesai", color = Blue) }
                 }
-                Spacer(Modifier.weight(1f))
-                if (tabs.size > 1) TextButton(onCloseAll) { Text("Tutup semua", color = Muted) }
-                TextButton(onDismiss) { Text("Selesai", color = Blue) }
-            }
-            Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(48.dp), shape = RoundedCornerShape(24.dp), color = SfHi, border = PanelBorder) {
-                Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Search, null, tint = Muted)
-                    BasicTextField(
-                        q, { q = it }, Modifier.weight(1f).padding(start = 10.dp), singleLine = true,
-                        textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface, fontSize = 15.sp),
-                        cursorBrush = SolidColor(Blue),
-                        decorationBox = { inner ->
-                            Box(contentAlignment = Alignment.CenterStart) {
-                                if (q.isEmpty()) Text("Telusuri halaman Anda", color = Muted, fontSize = 15.sp)
-                                inner()
-                            }
-                        }
-                    )
-                }
-            }
-            LazyVerticalGrid(
-                GridCells.Fixed(2), Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 112.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                gridItems(shown, key = { it.value.id }) { (i, t) ->
-                    val on = i == sel
-                    Surface(
-                        onClick = { onSelect(i) }, shape = RoundedCornerShape(20.dp),
-                        color = if (on) Blue.copy(alpha = 0.18f) else Sf,
-                        border = BorderStroke(if (on) 2.dp else 1.dp, if (on) Blue else Color(0xFF1F2A44))
-                    ) {
-                        Column(Modifier.padding(8.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.size(22.dp).clip(CircleShape).background(Color(0xFF14305E)), contentAlignment = Alignment.Center) {
-                                    Text((if (t.home) "M" else hostOf(t.url).removePrefix("www.").take(1).uppercase()).ifBlank { "?" },
-                                        color = Blue, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                if (mode == 0) {
+                    if (curSpace.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Lock, null, Modifier.size(16.dp), tint = Blue)
+                        Text("  Ruang privasi: ${spaces.firstOrNull { it.id == curSpace }?.name ?: ""}", Modifier.weight(1f), color = Blue, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        TextButton({ onSpace("") }) { Text("Keluar", color = Muted) }
+                    }
+                    Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(48.dp), shape = RoundedCornerShape(24.dp), color = SfHi, border = PanelBorder) {
+                        Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Search, null, tint = Muted)
+                            BasicTextField(
+                                q, { q = it }, Modifier.weight(1f).padding(start = 10.dp), singleLine = true,
+                                textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface, fontSize = 15.sp),
+                                cursorBrush = SolidColor(Blue),
+                                decorationBox = { inner ->
+                                    Box(contentAlignment = Alignment.CenterStart) {
+                                        if (q.isEmpty()) Text("Telusuri halaman Anda", color = Muted, fontSize = 15.sp)
+                                        inner()
+                                    }
                                 }
-                                Spacer(Modifier.width(8.dp))
-                                Text(if (t.home) "Halaman baru" else t.title, Modifier.weight(1f), maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                IconButton({ onClose(i) }, Modifier.size(28.dp)) { Icon(Icons.Default.Close, "Tutup", Modifier.size(18.dp)) }
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            Box(Modifier.fillMaxWidth().aspectRatio(0.75f).clip(RoundedCornerShape(14.dp)).background(SfHi), contentAlignment = Alignment.Center) {
-                                val b = t.thumb
-                                if (b != null && !t.home) Image(b.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
-                                else Text(if (t.home) "Beranda" else hostOf(t.url).removePrefix("www."), color = Muted, fontSize = 12.sp)
+                            )
+                        }
+                    }
+                    if (tabs.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Tidak ada halaman.", color = Muted) }
+                    LazyVerticalGrid(
+                        GridCells.Fixed(2), Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 112.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        gridItems(shown, key = { it.value.id }) { (i, t) ->
+                            val on = i == sel
+                            Surface(
+                                onClick = { onSelect(i) }, shape = RoundedCornerShape(20.dp),
+                                color = if (on) Blue.copy(alpha = 0.18f) else Sf,
+                                border = BorderStroke(if (on) 2.dp else 1.dp, if (on) Blue else Color(0xFF1F2A44))
+                            ) {
+                                Column(Modifier.padding(8.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(Modifier.size(22.dp).clip(CircleShape).background(Color(0xFF14305E)), contentAlignment = Alignment.Center) {
+                                            Text((if (t.home) "M" else hostOf(t.url).removePrefix("www.").take(1).uppercase()).ifBlank { "?" },
+                                                color = Blue, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(if (t.home) "Halaman baru" else t.title, Modifier.weight(1f), maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                        IconButton({ onClose(i) }, Modifier.size(28.dp)) { Icon(Icons.Default.Close, "Tutup", Modifier.size(18.dp)) }
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Box(Modifier.fillMaxWidth().aspectRatio(0.75f).clip(RoundedCornerShape(14.dp)).background(SfHi), contentAlignment = Alignment.Center) {
+                                        val b = t.thumb
+                                        if (b != null && !t.home) Image(b.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
+                                        else Text(if (t.home) "Beranda" else hostOf(t.url).removePrefix("www."), color = Muted, fontSize = 12.sp)
+                                    }
+                                }
                             }
                         }
                     }
+                } else {
+                    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        item {
+                            val on = curSpace.isEmpty()
+                            Surface(onClick = { if (on) mode = 0 else onSpace("") }, shape = RoundedCornerShape(16.dp), color = if (on) Blue.copy(alpha = 0.18f) else Sf,
+                                border = BorderStroke(1.dp, if (on) Blue else Color(0xFF1F2A44))) {
+                                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(IcGlobe, null, tint = Blue); Spacer(Modifier.width(12.dp))
+                                    Column(Modifier.weight(1f)) { Text("Umum", fontWeight = FontWeight.SemiBold); Text("Halaman biasa", style = MaterialTheme.typography.bodySmall, color = Muted) }
+                                }
+                            }
+                        }
+                        items(spaces, key = { it.id }) { sp ->
+                            val on = sp.id == curSpace
+                            Surface(onClick = { if (on) mode = 0 else ask = sp.id to false }, shape = RoundedCornerShape(16.dp), color = if (on) Blue.copy(alpha = 0.18f) else Sf,
+                                border = BorderStroke(1.dp, if (on) Blue else Color(0xFF1F2A44))) {
+                                Row(Modifier.fillMaxWidth().padding(start = 14.dp, top = 6.dp, bottom = 6.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Lock, null, tint = Blue); Spacer(Modifier.width(12.dp))
+                                    Column(Modifier.weight(1f)) { Text(sp.name, fontWeight = FontWeight.SemiBold, maxLines = 1); Text(if (on) "Aktif" else "Terkunci", style = MaterialTheme.typography.bodySmall, color = Muted) }
+                                    IconButton({ ask = sp.id to true }) { Icon(Icons.Default.Delete, "Hapus", tint = Muted) }
+                                }
+                            }
+                        }
+                        item { ActionBtn("Tambah", Blue, Modifier.fillMaxWidth()) { adding = true } }
+                    }
                 }
             }
+            if (mode == 0) FloatingActionButton(
+                onClick = onAdd, shape = RoundedCornerShape(20.dp), containerColor = Blue, contentColor = Color.White,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp).size(84.dp, 60.dp)
+            ) { Icon(Icons.Default.Add, "Tambah halaman", Modifier.size(30.dp)) }
         }
-        FloatingActionButton(
-            onClick = onAdd, shape = RoundedCornerShape(20.dp), containerColor = Blue, contentColor = Color.White,
-            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 20.dp).size(84.dp, 60.dp)
-        ) { Icon(Icons.Default.Add, "Tambah halaman", Modifier.size(30.dp)) }
+        bar()
+    }
+    ask?.let { (sid, del) ->
+        var pw by remember { mutableStateOf("") }; var bad by remember { mutableStateOf(false) }
+        val sp = spaces.firstOrNull { it.id == sid }
+        AlertDialog(onDismissRequest = { ask = null }, title = { Text(if (del) "Hapus ruang privasi" else sp?.name ?: "Privasi") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (del) Text("Halaman, riwayat, cookie, dan unduhan ruang ini dihapus permanen.", fontSize = 13.sp, color = Muted)
+                    OutlinedTextField(pw, { pw = it; bad = false }, singleLine = true, label = { Text("Sandi") }, isError = bad,
+                        supportingText = { if (bad) Text("Sandi salah") }, visualTransformation = PasswordVisualTransformation())
+                }
+            },
+            confirmButton = { TextButton({ if (sp != null && Privacy.verify(sp, pw)) { ask = null; if (del) onDelete(sid) else { onSpace(sid) } } else bad = true }) { Text(if (del) "Hapus" else "Masuk", color = Blue) } },
+            dismissButton = { TextButton({ ask = null }) { Text("Batal", color = Muted) } })
+    }
+    if (adding) {
+        var nm by remember { mutableStateOf("") }; var pw by remember { mutableStateOf("") }
+        AlertDialog(onDismissRequest = { adding = false; onResetTree() }, title = { Text("Ruang privasi baru") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(nm, { nm = it }, singleLine = true, label = { Text("Nama") })
+                    OutlinedTextField(pw, { pw = it }, singleLine = true, label = { Text("Sandi (min. 4 karakter)") }, visualTransformation = PasswordVisualTransformation())
+                    Text("Lokasi simpan unduhan", fontSize = 13.sp, color = Muted)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(pickedTree.isEmpty(), { onResetTree() }, { Text("Internal") })
+                        FilterChip(pickedTree.isNotEmpty(), { onPickTree() }, { Text(if (pickedTree.isEmpty()) "Pilih folder" else treeLabel(pickedTree), maxLines = 1) })
+                    }
+                    Text("Internal: tidak terlihat aplikasi lain. Folder pilihan: subfolder tersembunyi (.nomedia), tidak muncul di galeri.", fontSize = 12.sp, color = Muted)
+                }
+            },
+            confirmButton = { TextButton({ onCreate(nm.trim(), pw, pickedTree); adding = false }, enabled = nm.isNotBlank() && pw.length >= 4) { Text("Simpan", color = Blue) } },
+            dismissButton = { TextButton({ adding = false; onResetTree() }) { Text("Batal", color = Muted) } })
     }
 }
 
@@ -1481,14 +1574,26 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     var pageLoading by remember { mutableStateOf(false) }
     var showTools by remember { mutableStateOf(false) }
     var showTabs by remember { mutableStateOf(false) }
-    var showExt by remember { mutableStateOf(false) }
     var onb by remember { mutableStateOf(!vm.prefs.bool("onb", false)) }
     var barsOn by remember { mutableStateOf(true) }
     var tick by remember { mutableIntStateOf(0) }
     var editing by remember { mutableStateOf(false) }
     var fs by remember { mutableStateOf(false) }
-    var offer by remember { mutableStateOf(false) } // popup "Unduh video" sementara (menggantikan tombol melayang)
     val tabs = remember { mutableStateListOf<WTab>() }
+    var curSpace by remember { mutableStateOf("") }
+    var spaces by remember { mutableStateOf(Privacy.list(act)) }
+    var newTree by remember { mutableStateOf("") }
+    var profSettings by remember { mutableStateOf(false) }
+    var dlSub by remember { mutableIntStateOf(0) }
+    var lastBack by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(Unit) { Privacy.clearPlay(act) }
+    fun sp(): Prefs = if (curSpace.isEmpty()) vm.prefs else Privacy.prefs(act, curSpace)
+    val spaceTree = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u ->
+        if (u != null) {
+            runCatching { act.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
+            newTree = u.toString()
+        }
+    }
     var idx by remember { mutableIntStateOf((vm.prefs.str("tabidx").toIntOrNull() ?: 0).coerceIn(0, (vm.prefs.list("tabs").size - 1).coerceIn(0, 7))) }
     fun cur() = tabs.getOrNull(idx)
     fun toast(s: String) = Toast.makeText(act, s, Toast.LENGTH_SHORT).show()
@@ -1513,8 +1618,8 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     }
     fun saveTabs() {
         if (incog) return
-        vm.prefs.setList("tabs", tabs.map { if (it.home || !it.url.startsWith("http")) "-" else it.url })
-        vm.prefs.setStr("tabidx", idx.toString())
+        sp().setList("tabs", tabs.map { if (it.home || !it.url.startsWith("http")) "-" else it.url })
+        sp().setStr("tabidx", idx.toString())
     }
     fun ensureLoaded() { cur()?.let { t -> t.pending?.let { p -> t.pending = null; t.web.loadUrl(p) } } }
     Hooks.save = { saveTabs() }
@@ -1528,21 +1633,21 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
                 t.url = u; t.home = false; saveTabs()
                 if (cur() === t) {
                     vm.reset(); input = u; barsOn = true; tick++
-                    if (u.startsWith("http") && !incog) { vm.prefs.push("hist", u); history = vm.prefs.list("hist") }
+                    if (u.startsWith("http") && !incog) { sp().push("hist", u); history = sp().list("hist") }
                 }
             },
             onLoading = { if (cur() === t) pageLoading = it },
             onMeta = { ti, th -> if (ti.isNotBlank()) t.title = ti; if (cur() === t) vm.onMeta(ti, th) },
-            onFull = { on -> fs = on; if (on) barsOn = false }
+            onFull = { on -> fs = on; if (on) barsOn = false },
+            ctxId = if (curSpace.isEmpty()) null else "p_$curSpace"
         )
         t = WTab(UUID.randomUUID().toString(), g, g)
         g.adBlock = adOn; g.allow = allow; g.httpsOnly = httpsOnly
         return t
     }
     remember {
-        val saved = vm.prefs.list("tabs").take(8)
-        if (saved.isEmpty()) tabs += newTab()
-        else saved.forEach { u0 ->
+        val saved = sp().list("tabs").take(8)
+        saved.forEach { u0 ->
             val t = newTab()
             if (u0.startsWith("http")) { t.url = u0; t.home = false; t.pending = u0 }
             tabs += t
@@ -1557,10 +1662,28 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
         val t = tabs.removeAt(i)
         if (i < idx) idx--
         t.web.destroy()
-        if (tabs.isEmpty()) tabs += newTab()
-        idx = idx.coerceIn(0, tabs.lastIndex); vm.reset(); input = cur()?.url ?: ""; ensureLoaded(); saveTabs()
+        idx = idx.coerceIn(0, maxOf(0, tabs.lastIndex)); vm.reset(); input = cur()?.url ?: ""; ensureLoaded(); saveTabs()
     }
-    fun go(u: String) { cur()?.let { it.web.loadUrl(u); it.home = false }; tab = Tab.BROWSER }
+    fun go(u: String) { if (cur() == null) { tabs += newTab(); idx = tabs.lastIndex }; cur()?.let { it.web.loadUrl(u); it.home = false }; tab = Tab.BROWSER }
+    fun switchSpace(id: String) {
+        saveTabs()
+        tabs.toList().forEach { it.web.destroy() }; tabs.clear()
+        curSpace = id; vm.space = id; GeckoHost.priv = id.isNotEmpty()
+        val p = sp()
+        history = p.list("hist"); bookmarks = p.list("bm"); shortcuts = loadSites(p)
+        p.list("tabs").take(8).forEach { u0 ->
+            val t = newTab()
+            if (u0.startsWith("http")) { t.url = u0; t.home = false; t.pending = u0 }
+            tabs += t
+        }
+        idx = (p.str("tabidx").toIntOrNull() ?: 0).coerceIn(0, maxOf(0, tabs.lastIndex))
+        vm.reset(); input = cur()?.url ?: ""; tab = Tab.BROWSER; profSettings = false; showTabs = false; barsOn = true; tick++
+        ensureLoaded()
+    }
+    LaunchedEffect(curSpace) {
+        if (curSpace.isEmpty()) act.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        else act.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+    }
     LaunchedEffect(Incoming.url) { Incoming.url?.let { u -> Incoming.url = null; DebugLog.add("BUKA", u); addTab(); go(u) } }
 
     LaunchedEffect(adOn, allow, httpsOnly, tpBlock, incog, vpnOn, proxy, pUser, pPass, engine, Doh.enabled, tabs.size) {
@@ -1593,19 +1716,17 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
         when {
             fs -> cur()?.web?.exitFs()
             showTabs -> showTabs = false
+            tab == Tab.PROFILE && profSettings -> profSettings = false
             tab != Tab.BROWSER -> tab = Tab.BROWSER
-            c != null && c.home && c.url.startsWith("http") -> c.home = false
             c != null && !c.home && c.web.canGoBack() -> c.web.goBack()
             c != null && !c.home -> c.home = true
-            else -> act.finish()
+            else -> { val now = System.currentTimeMillis(); if (now - lastBack < 2000) act.finish() else { lastBack = now; toast("Tekan sekali lagi untuk keluar") } }
         }
     }
     val videos = vm.visible()
-    LaunchedEffect(videos.firstOrNull()?.url) {
-        if (videos.isNotEmpty()) { offer = true; delay(6000); offer = false } else offer = false
-    }
-    val activeCount = vm.tasks.count { it.status == TaskStatus.DOWNLOADING || it.status == TaskStatus.MERGING || it.status == TaskStatus.QUEUED }
-    val onTab: (Tab) -> Unit = { t -> if (t == Tab.BROWSER && tab == Tab.BROWSER) { cur()?.let { if (it.home && it.url.startsWith("http")) it.home = false } } else tab = t; if (t == Tab.BROWSER) { barsOn = true; tick++ } }
+    val activeCount = vm.shown.count { it.status == TaskStatus.DOWNLOADING || it.status == TaskStatus.MERGING || it.status == TaskStatus.QUEUED }
+    val openTabs: () -> Unit = { cur()?.let { snap(it) }; showTabs = true }
+    val onTab: (Tab) -> Unit = { t -> showTabs = false; if (t == Tab.BROWSER && tab == Tab.BROWSER) { cur()?.let { if (it.home && it.url.startsWith("http")) it.home = false } } else tab = t; if (t == Tab.BROWSER) { barsOn = true; tick++ } }
 
     Box(Modifier.fillMaxSize().background(Bg)) {
         Column(Modifier.fillMaxSize()) {
@@ -1615,28 +1736,42 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
                     v.visibility = if (onPage && !showTabs) View.VISIBLE else View.INVISIBLE
                 })
                 when (tab) {
-                    Tab.BROWSER -> if (c?.home == true) HomeScreen({ u -> go(u) }, vm.tasks, { tab = Tab.DOWNLOADS }, c?.url?.takeIf { it.startsWith("http") }, { c?.home = false },
+                    Tab.BROWSER -> if (c == null || c.home) HomeScreen({ u -> go(u) }, vm.shown, { tab = Tab.DOWNLOADS }, c?.url?.takeIf { it.startsWith("http") }, { c?.home = false },
                         shortcuts,
                         { n, u ->
                             val full = if (u.startsWith("http")) u else "https://$u"; val h = hostOf(full)
                             if (h.isNotBlank()) {
                                 val nm = n.ifBlank { h.removePrefix("www.").substringBefore('.').replaceFirstChar { it.uppercase() } }
-                                shortcuts = shortcuts + Site(nm, h, palette[(h.hashCode() and 0x7fffffff) % palette.size], full); saveSites(vm.prefs, shortcuts)
+                                shortcuts = shortcuts + Site(nm, h, palette[(h.hashCode() and 0x7fffffff) % palette.size], full); saveSites(sp(), shortcuts)
                             }
                         },
-                        { st -> shortcuts = shortcuts - st; saveSites(vm.prefs, shortcuts) }, engine, { tab = Tab.HISTORY })
-                    Tab.HISTORY -> HistoryScreen(history, bookmarks, { u -> go(u) }, { vm.prefs.setList("hist", emptyList()); history = emptyList() },
-                        { u -> vm.prefs.setList("bm", bookmarks - u); bookmarks = vm.prefs.list("bm") })
-                    Tab.DOWNLOADS -> DownloadsScreen(vm, act)
-                    Tab.FILES -> FilesScreen(act, vm.tasks.count { it.status == TaskStatus.DONE })
-                    Tab.SETTINGS -> SettingsScreen(
+                        { st -> shortcuts = shortcuts - st; saveSites(sp(), shortcuts) }, engine, { tab = Tab.PROFILE })
+                    Tab.DOWNLOADS -> Column(Modifier.fillMaxSize()) {
+                        Row(Modifier.statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ModePill(dlSub == 0, { dlSub = 0 }) { Text("Unduhan") }
+                            ModePill(dlSub == 1, { dlSub = 1 }) { Text("File") }
+                        }
+                        Box(Modifier.weight(1f)) {
+                            if (dlSub == 0) DownloadsScreen(vm, act)
+                            else FilesScreen(act, vm.shown.count { it.status == TaskStatus.DONE }, spaces.firstOrNull { it.id == curSpace })
+                        }
+                    }
+                    Tab.EXT -> ExtensionsSheet(act) { tab = Tab.BROWSER }
+                    Tab.PROFILE -> if (!profSettings) Box(Modifier.fillMaxSize()) {
+                        HistoryScreen(history, bookmarks, { u -> go(u) }, { sp().setList("hist", emptyList()); history = emptyList() },
+                            { u -> sp().setList("bm", bookmarks - u); bookmarks = sp().list("bm") })
+                        IconButton({ profSettings = true }, Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(top = 6.dp, end = 6.dp)) { Icon(Icons.Default.Settings, "Pengaturan", tint = Muted) }
+                    } else Box(Modifier.fillMaxSize()) {
+                        SettingsScreen(
                         act, adOn, { adOn = it }, vm.ads, { vm.ads = 0 }, allow, { allow = allow - it },
                         httpsOnly, { httpsOnly = it }, tpBlock, { tpBlock = it }, incog, { incog = it }, vpnOn, { vpnOn = it }, proxy, { proxy = it },
                         pUser, pPass, { a, b -> pUser = a; pPass = b }, engine, { engine = it },
                         { GeckoHost.clearCookies(); toast("Cookie dihapus") },
                         { tabs.forEach { it.web.clearCache(true) }; toast("Cache dihapus") },
-                        { vm.prefs.setList("hist", emptyList()); history = emptyList() }, { vm.prefs.setList("bm", emptyList()); bookmarks = emptyList() },
+                        { sp().setList("hist", emptyList()); history = emptyList() }, { sp().setList("bm", emptyList()); bookmarks = emptyList() },
                         saveTree, { treePicker.launch(null) }, { saveTree = ""; vm.prefs.setStr("tree", "") }, vm.prefs)
+                        TextButton({ profSettings = false }, Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(top = 6.dp, end = 6.dp)) { Text("Profil", color = Blue) }
+                    }
                 }
                 if (onPage && c != null) {
                     if (pageLoading && !barsOn) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp).align(Alignment.TopCenter))
@@ -1656,48 +1791,40 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
                                     IconButton({ if (pageLoading) { c.web.stopLoading(); pageLoading = false } else c.web.reload() }, Modifier.size(38.dp)) {
                                         Icon(if (pageLoading) Icons.Default.Close else Icons.Default.Refresh, "Muat ulang", Modifier.size(18.dp), tint = Muted)
                                     }
+                                    IconButton({ showTools = true }, Modifier.size(38.dp)) { Icon(Icons.Default.MoreVert, "Opsi halaman", Modifier.size(18.dp), tint = Muted) }
                                 }
                             }
                             if (pageLoading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp)) else Spacer(Modifier.height(2.dp))
                         }
                     }
                     androidx.compose.animation.AnimatedVisibility(barsOn && !fs, Modifier.align(Alignment.BottomCenter), enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
-                        Row(Modifier.fillMaxWidth().background(Sf).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-                            BarBtn({ if (c.web.canGoBack()) c.web.goBack() else c.home = true }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali", Modifier.size(22.dp), tint = BarIc) }
-                            BarBtn({ c.home = true }) { Icon(Icons.Default.Home, "Beranda", Modifier.size(22.dp), tint = BarIc) }
-                            BarBtn({ tab = Tab.DOWNLOADS }) { BadgedBox(badge = { if (activeCount > 0) Badge { Text("$activeCount") } }) { Icon(IcDownload, "Unduhan", Modifier.size(22.dp), tint = BarIc) } }
-                            BarBtn({ cur()?.let { snap(it) }; showTabs = true }) {
-                                Surface(Modifier.size(24.dp), shape = RoundedCornerShape(6.dp), color = Color.Transparent, border = BorderStroke(1.5.dp, BarIc)) {
-                                    Box(contentAlignment = Alignment.Center) { Text("${tabs.size}", color = BarIc, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
-                                }
-                            }
-                            BarBtn({ showExt = true }) { Icon(IcPuzzle, "Ekstensi", Modifier.size(22.dp), tint = BarIc) }
-                            BarBtn({ showTools = true }) { Icon(Icons.Default.MoreVert, "Menu", Modifier.size(22.dp), tint = BarIc) }
-                        }
+                        Box(Modifier.background(Sf)) { ForgeNav(tab, false, activeCount, tabs.size, openTabs, onTab) }
                     }
-                    androidx.compose.animation.AnimatedVisibility(offer && videos.isNotEmpty() && !showTabs, Modifier.align(Alignment.TopCenter), enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
-                        Surface(
-                            Modifier.statusBarsPadding().padding(top = if (barsOn && !fs) 54.dp else 8.dp).clickable { offer = false; vm.openSheet() },
-                            shape = RoundedCornerShape(24.dp), color = Sf, shadowElevation = 6.dp, border = BorderStroke(1.dp, Blue)
-                        ) {
-                            Row(Modifier.padding(start = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(IcDownload, null, Modifier.size(18.dp), tint = Blue)
-                                Text(if (videos.size > 1) "  Unduh video (${videos.size})" else "  Unduh video ini", color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                IconButton({ offer = false }, Modifier.size(36.dp)) { Icon(Icons.Default.Close, "Tutup", Modifier.size(16.dp), tint = Muted) }
-                            }
+                    if (videos.isNotEmpty() && !showTabs && !fs) Surface(
+                        { vm.openSheet() }, Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = if (barsOn) 96.dp else 24.dp),
+                        shape = CircleShape, color = Blue, shadowElevation = 6.dp
+                    ) {
+                        Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(IcDownload, "Unduh video", Modifier.size(20.dp), tint = Color.White)
+                            if (videos.size > 1) Text(" ${videos.size}", color = Color.White, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
             }
-            if (!onPage) ForgeNav(tab, activeCount, tabs.size, { cur()?.let { snap(it) }; showTabs = true }, onTab)
+            if (!onPage) ForgeNav(tab, false, activeCount, tabs.size, openTabs, onTab)
         }
-        if (showTabs) TabSwitcher(tabs, idx, { selectTab(it); showTabs = false }, { closeTab(it) }, { addTab(); showTabs = false },
-            { repeat(tabs.size) { closeTab(0) } }, { showTabs = false })
-        player?.let { p -> VideoPlayer(p.first, p.second) { player = null } }
+        if (showTabs) TabSwitcher(tabs, idx, { selectTab(it); showTabs = false },
+            { closeTab(it); if (tabs.isEmpty()) { showTabs = false; tab = Tab.BROWSER } }, { addTab(); showTabs = false },
+            { repeat(tabs.size) { closeTab(0) }; showTabs = false; tab = Tab.BROWSER }, { showTabs = false },
+            spaces, curSpace, { id -> switchSpace(id) },
+            { n, p, t -> Privacy.create(act, n, p, t); spaces = Privacy.list(act); newTree = ""; toast("Ruang \"$n\" dibuat") },
+            { id -> if (curSpace == id) switchSpace(""); Privacy.delete(act, id); spaces = Privacy.list(act); toast("Ruang dihapus") },
+            newTree, { spaceTree.launch(null) }, { newTree = "" },
+            { ForgeNav(Tab.BROWSER, true, activeCount, tabs.size, {}, onTab) })
+        player?.let { p -> VideoPlayer(p.first, p.second) { player = null; Privacy.clearPlay(act) } }
     }
 
     if (vm.sheet) ModalBottomSheet({ vm.closeSheet() }, containerColor = Sf) { PickerContent(vm) }
-    if (showExt) ExtensionsSheet(act) { showExt = false }
     GeckoHost.permAsk?.let { PermDialog(it) }
     GeckoHost.popup?.let { PopupDialog(it) }
     GeckoHost.saveAsk?.let { SaveLoginDialog(it) }
@@ -1707,17 +1834,10 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
     if (showTools) ModalBottomSheet({ showTools = false }, containerColor = Sf) {
         val host = hostOf(input)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).navigationBarsPadding().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Alat halaman", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text("Opsi halaman", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             if (host.isNotEmpty()) Text(host, style = MaterialTheme.typography.bodySmall, color = Muted)
             if (videos.isNotEmpty()) ActionBtn("Unduh video (${videos.size})", Blue, Modifier.fillMaxWidth()) { showTools = false; vm.openSheet() }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ActionBtn("Riwayat", Blue, Modifier.weight(1f)) { tab = Tab.HISTORY; showTools = false }
-                ActionBtn("Unduhan", Blue, Modifier.weight(1f)) { tab = Tab.DOWNLOADS; showTools = false }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ActionBtn("File", Blue, Modifier.weight(1f)) { tab = Tab.FILES; showTools = false }
-                ActionBtn("Pengaturan", Blue, Modifier.weight(1f)) { tab = Tab.SETTINGS; showTools = false }
-            }
+            ActionBtn("Beranda", Blue, Modifier.fillMaxWidth()) { cur()?.home = true; showTools = false }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ActionBtn("Maju", Blue, Modifier.weight(1f)) { cur()?.web?.goForward(); showTools = false }
                 val tw = cur(); val trOn = host.endsWith("translate.goog") && tw?.orig != null
@@ -1746,7 +1866,7 @@ fun BrowserScreen(vm: BrowserVM = viewModel()) {
                 GeckoHost.clearCookies(); GeckoHost.clearCache(); toast("Dibersihkan")
             }
             ActionBtn("Bookmark halaman ini", Blue, enabled = web) {
-                vm.prefs.push("bm", input); bookmarks = vm.prefs.list("bm"); showTools = false; toast("Ditambahkan ke bookmark")
+                sp().push("bm", input); bookmarks = sp().list("bm"); showTools = false; toast("Ditambahkan ke bookmark")
             }
             ActionBtn("Bagikan tautan", Blue, enabled = web) {
                 runCatching { act.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, input), "Bagikan")) }

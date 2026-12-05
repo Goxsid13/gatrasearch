@@ -301,6 +301,13 @@ object Gatra {
         return map.values.toList()
     }
 
+    /** Buang gambar yang URL aslinya sudah tampil di halaman sebelumnya untuk query sama (Bing/DDG kerap mengulang hasil saat offset tinggi). */
+    private fun dedupAgainstPrevPages(c: Context, q: String, cat: String, page: Int, out: List<R>): List<R> = try {
+        val seen = HashSet<String>()
+        for (pg in 1 until page) serpGet(c, q, cat, pg)?.forEach { seen.add(norm(it.img.ifEmpty { it.url })) }
+        out.filter { norm(it.img.ifEmpty { it.url }) !in seen }
+    } catch (e: Exception) { out }
+
     private fun simplify(q: String) = q.replace(Regex("""["'+]|(^|\s)-|\b\w+:\S+"""), " ").replace(Regex("\\s+"), " ").trim()
 
     private fun par(l: List<Pair<String, () -> List<R>>>): List<Pair<String, List<R>>> =
@@ -322,6 +329,7 @@ object Gatra {
             "img" -> {
                 out = img(q)
                 if (out.isEmpty() && sq != null) { how = "kata disederhanakan"; out = img(sq) }
+                if (page > 1) out = dedupAgainstPrevPages(c, q, cat, page, out)
             }
             "vid" -> {
                 out = weave(par(listOf<Pair<String, () -> List<R>>>("YouTube" to { if (page == 1) youtube(q) else emptyList<R>() }, "DuckDuckGo" to { ddgVideos(q, page) }) + ex { searx(sx, q, "vid", page) }))

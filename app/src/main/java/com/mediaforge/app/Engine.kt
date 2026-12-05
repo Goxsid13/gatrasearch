@@ -371,6 +371,8 @@ class DownloadEngine(private val ctx: Context, private val http: OkHttpClient) {
             "ts" -> "video/mp2t"; "webm" -> "video/webm"; "mkv" -> "video/x-matroska"
             "mov" -> "video/quicktime"; else -> "video/mp4"
         }
+        val sid = TaskStore.sp[f.parentFile?.name ?: ""].orEmpty()
+        if (sid.isNotEmpty()) Privacy.get(ctx, sid)?.let { return@withContext Privacy.store(ctx, it, f, name, ext, mime) }
         val tree = Prefs(ctx).str("tree")
         if (tree.isNotEmpty()) runCatching {
             val t = Uri.parse(tree)

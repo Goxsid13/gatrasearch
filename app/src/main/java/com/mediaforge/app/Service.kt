@@ -25,6 +25,7 @@ object TaskStore {
     val tasks = mutableStateListOf<DownloadTaskUiState>()
     val src = ConcurrentHashMap<String, Pair<DetectedVideoStream, VideoQualityOption>>()
     val jobs = ConcurrentHashMap<String, Job>()
+    val sp = ConcurrentHashMap<String, String>() // id unduhan -> id ruang privasi
     var onAction: ((String) -> Unit)? = null
 }
 

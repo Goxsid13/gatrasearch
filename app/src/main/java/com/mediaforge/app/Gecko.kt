@@ -51,17 +51,19 @@ object GeckoHost {
 
     private fun entry(l: Vault.Login) = Autocomplete.LoginEntry.Builder().guid(l.id).origin(l.origin).formActionOrigin(l.origin).username(l.user).password(l.pass).build()
 
+    @Volatile var priv = false // ruang privasi aktif: brankas sandi umum tidak dipakai
     private val storage = object : Autocomplete.StorageDelegate {
         override fun onLoginFetch(domain: String): GeckoResult<Array<Autocomplete.LoginEntry>>? =
-            GeckoResult.fromValue(Vault.forDomain(domain).map { entry(it) }.toTypedArray())
+            GeckoResult.fromValue(if (priv) emptyArray() else Vault.forDomain(domain).map { entry(it) }.toTypedArray())
         override fun onLoginSave(login: Autocomplete.LoginEntry) {
             val o: String? = login.origin
-            if (o != null && Vault.enabled) Vault.save(o, login.username ?: "", login.password ?: "")
+            if (o != null && Vault.enabled && !priv) Vault.save(o, login.username ?: "", login.password ?: "")
         }
     }
 
     val promptDel = object : GeckoSession.PromptDelegate {
         override fun onLoginSave(session: GeckoSession, request: GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSaveOption>): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
+            if (priv) return GeckoResult.fromValue(request.dismiss())
             val opt = request.options.firstOrNull() ?: return null
             val e = opt.value
             val origin: String = e.origin ?: return null
@@ -77,7 +79,7 @@ object GeckoHost {
         }
         override fun onLoginSelect(session: GeckoSession, request: GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSelectOption>): GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? {
             val opts = request.options.toList()
-            if (opts.isEmpty() || !Vault.enabled) return null
+            if (opts.isEmpty() || !Vault.enabled || priv) return null
             val r = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
             selectAsk = SelectAsk(opts.map { it.value.username ?: "(tanpa nama)" },
                 { i -> selectAsk = null; r.complete(request.confirm(opts[i])) },
@@ -259,9 +261,10 @@ class GWeb(
     private val onPage: (String) -> Unit,
     private val onLoading: (Boolean) -> Unit,
     private val onMeta: (String, String) -> Unit,
-    private val onFull: (Boolean) -> Unit
+    private val onFull: (Boolean) -> Unit,
+    ctxId: String? = null
 ) {
-    val session = GeckoSession()
+    val session = GeckoSession(GeckoSessionSettings.Builder().apply { if (ctxId != null) contextId(ctxId) }.build())
     @Volatile var adBlock = true
         set(v) { field = v; GeckoHost.adOn = v; applyTp() }
     @Volatile var allow: Set<String> = emptySet()

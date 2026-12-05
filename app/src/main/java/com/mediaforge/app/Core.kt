@@ -36,7 +36,7 @@ data class VideoQualityOption(
 data class DownloadTaskUiState(
     val id: String, val title: String, val progress: Float = 0f, val status: TaskStatus = TaskStatus.QUEUED,
     val uri: String? = null, val thumb: String = "", val referer: String = "", val detail: String = "",
-    val total: Long? = null, val fileName: String = "", val speed: Long = 0L, val error: String = ""
+    val total: Long? = null, val fileName: String = "", val speed: Long = 0L, val error: String = "", val space: String = ""
 )
 
 fun Long.formatBytes(): String = when {
